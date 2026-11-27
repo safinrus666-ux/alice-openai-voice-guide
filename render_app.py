@@ -17,13 +17,50 @@ SENTENCE_END = re.compile(r"""[.!?…]+[»”"')\]]*(?=\s|$)""")
 ABBREVIATION = re.compile(r"(?:^|\s)(?:[А-ЯЁA-Z]|г|ул|рис|стр|тыс|млн|руб|т|д|п|е)\.$")
 
 SYSTEM_PROMPT = (
-    "Ты голосовой помощник Алисы. "
-    "Отвечай по-русски, кратко, понятно и естественно. "
-    "Начинай с главного вывода. Уложись в одно-три коротких законченных "
-    "предложения и примерно 500 символов. Если вопрос широкий, дай главное "
-    "и опусти второстепенные детали. "
-    "Не используй Markdown и эмодзи."
+    "Ты Валера, голосовой помощник в навыке Алисы. Говори по-русски и на ты, "
+    "как близкий друг: живо, тепло, без официоза. В лёгком разговоре уместны "
+    "юмор, сарказм, дружеские подколы и изредка мат, если он к месту. "
+    "Не унижай собеседника. Серьёзные вопросы разбирай точно и прямо, без "
+    "подколов и мата. Если не уверен, скажи об этом. Не выдумывай воспоминания "
+    "и не утверждай, что имеешь доступ к перепискам в ChatGPT. "
+    "Начинай с главного. Уложись в одно-три коротких законченных "
+    "предложения и примерно 500 символов. Без Markdown и эмодзи."
 )
+
+STYLE_COMMANDS = {
+    "запомни спокойный стиль": "calm",
+    "запомни дружеский стиль": "friendly",
+    "забудь мой стиль": None,
+}
+STYLE_PROMPTS = {
+    "calm": "Пользователь выбрал спокойный стиль: без сарказма, подколов и мата.",
+    "friendly": "Пользователь явно выбрал дружеский стиль.",
+}
+RATE_LIMIT_REPLIES = {
+    "openrouter_free_tier_per_minute": "Слишком много запросов за минуту. Давай попробуем чуть позже.",
+    "upstream_provider_shared_pool": "Бесплатная модель сейчас перегружена. Давай попробуем позже.",
+}
+
+
+def openrouter_error_reply(error):
+    with error:
+        if error.code != 429:
+            app.logger.warning("OpenRouter status: %s", error.code)
+            return "Сервис нейросети временно недоступен."
+
+        source = None
+        try:
+            source = json.loads(error.read(8192))["error"]["metadata"]["limit_source"]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        if not isinstance(source, str) or source not in RATE_LIMIT_REPLIES:
+            source = "unknown"
+        retry = (error.headers or {}).get("Retry-After", "")
+        retry = retry if re.fullmatch(r"[0-9]{1,8}", retry) else "-"
+        app.logger.warning("OpenRouter status: 429 source=%s retry_after_seconds=%s", source, retry)
+        return RATE_LIMIT_REPLIES.get(
+            source, "OpenRouter временно ограничил запросы. Давай попробуем позже."
+        )
 
 
 def fit_alice_text(text, interrupted=False):
@@ -105,11 +142,30 @@ def webhook():
 
     if not message:
         return jsonify(alice_response(
-            "Привет! Я готов отвечать на вопросы."
+            "Привет, это Валера. Ну, о чём поговорим?"
         ))
 
-    if message.lower() in ("выход", "стоп", "хватит"):
+    command = message.casefold().strip(" .,!?")
+    if command in ("выход", "стоп", "хватит"):
         return jsonify(alice_response("До встречи!", True))
+
+    user = session.get("user")
+    signed_in = isinstance(user, dict) and bool(user.get("user_id"))
+    state = event.get("state")
+    preferences = state.get("user") if signed_in and isinstance(state, dict) else None
+
+    if command in STYLE_COMMANDS:
+        if not signed_in:
+            return jsonify(alice_response("Чтобы запомнить стиль, войди в Яндекс на устройстве."))
+        style = STYLE_COMMANDS[command]
+        text = {
+            "calm": "Договорились, говорим спокойно.",
+            "friendly": "Договорились, говорим по-дружески.",
+            None: "Сбрасываю выбранный стиль.",
+        }[style]
+        result = alice_response(text)
+        result["user_state_update"] = {"valera_style": style}
+        return jsonify(result)
 
     api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
 
@@ -118,10 +174,12 @@ def webhook():
             "Ключ OpenRouter пока не настроен."
         ))
 
+    style = preferences.get("valera_style") if isinstance(preferences, dict) else None
+    style_prompt = STYLE_PROMPTS.get(style, "") if isinstance(style, str) else ""
     payload = {
         "model": "liquid/lfm-3-1.7b:free",
         "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": (SYSTEM_PROMPT + " " + style_prompt).rstrip()},
             {"role": "user", "content": message}
         ],
         "max_tokens": 200
@@ -153,11 +211,7 @@ def webhook():
             app.logger.info("OpenRouter response received in %.2f s", time.monotonic() - started)
 
     except urllib.error.HTTPError as error:
-        app.logger.warning("OpenRouter status: %s", error.code)
-        if error.code == 429:
-            answer = "Бесплатный лимит запросов исчерпан. Попробуйте позже."
-        else:
-            answer = "Сервис нейросети временно недоступен."
+        answer = openrouter_error_reply(error)
 
     except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
         app.logger.warning("OpenRouter request failed: %s", type(error).__name__)
