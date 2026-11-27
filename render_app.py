@@ -1,6 +1,7 @@
 import os
 import hmac
 import json
+import re
 import time
 import urllib.request
 import urllib.error
@@ -11,19 +12,49 @@ app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
 
 OPENROUTER_TIMEOUT_SECONDS = 2.8
+ALICE_TEXT_LIMIT = 1024
+SENTENCE_END = re.compile(r"""[.!?…]+[»”"')\]]*(?=\s|$)""")
+ABBREVIATION = re.compile(r"(?:^|\s)(?:[А-ЯЁA-Z]|г|ул|рис|стр|тыс|млн|руб|т|д|п|е)\.$")
 
 SYSTEM_PROMPT = (
     "Ты голосовой помощник Алисы. "
     "Отвечай по-русски, кратко, понятно и естественно. "
+    "Начинай с главного вывода. Уложись в одно-три коротких законченных "
+    "предложения и примерно 500 символов. Если вопрос широкий, дай главное "
+    "и опусти второстепенные детали. "
     "Не используй Markdown и эмодзи."
 )
 
 
-def alice_response(text, end_session=False):
+def fit_alice_text(text, interrupted=False):
+    text = text.strip()
+    if text and not interrupted and len(text) <= ALICE_TEXT_LIMIT:
+        if re.search(r"""[.!?…][»”"')\]]*$""", text):
+            return text
+        if len(text) < ALICE_TEXT_LIMIT:
+            return text.rstrip(",;:—–- ") + "."
+
+    # Inspect the original text so the character limit cannot create a false
+    # sentence boundary inside an abbreviation, number, or URL.
+    end = 0
+    for match in SENTENCE_END.finditer(text):
+        if match.end() > ALICE_TEXT_LIMIT:
+            break
+        if match.group().startswith(".") and ABBREVIATION.search(text[:match.start() + 1]):
+            continue
+        if interrupted and match.end() == len(text) and match.group().startswith(("…", "...")):
+            break
+        end = match.end()
+    if end:
+        return text[:end]
+    return "Не получилось дать короткий ответ. Спросите о чём-нибудь более конкретном."
+
+
+def alice_response(text, end_session=False, *, interrupted=False):
     return {
         "version": "1.0",
         "response": {
-            "text": text[:1024],
+            "text": fit_alice_text(text, interrupted),
             "end_session": end_session
         }
     }
@@ -107,15 +138,18 @@ def webhook():
     )
 
     started = time.monotonic()
+    interrupted = False
     try:
         with urllib.request.urlopen(api_request, timeout=OPENROUTER_TIMEOUT_SECONDS) as response:
             data = json.load(response)
 
-        answer = data["choices"][0]["message"]["content"]
+        choice = data["choices"][0]
+        answer = choice["message"]["content"]
 
         if not isinstance(answer, str) or not answer.strip():
             answer = "Не удалось получить ответ. Повторите вопрос."
         else:
+            interrupted = choice.get("finish_reason") == "length"
             app.logger.info("OpenRouter response received in %.2f s", time.monotonic() - started)
 
     except urllib.error.HTTPError as error:
@@ -129,4 +163,4 @@ def webhook():
         app.logger.warning("OpenRouter request failed: %s", type(error).__name__)
         answer = "Не удалось получить ответ. Попробуйте ещё раз."
 
-    return jsonify(alice_response(answer))
+    return jsonify(alice_response(answer, interrupted=interrupted))
