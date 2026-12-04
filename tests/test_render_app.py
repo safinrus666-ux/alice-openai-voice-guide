@@ -2,6 +2,8 @@ import io
 import json
 import os
 import runpy
+import threading
+import time
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
@@ -79,7 +81,11 @@ class RenderWebhookTests(unittest.TestCase):
 
     def test_history_reset_exit_style_and_size(self):
         history = {"question": "вопрос", "answer": "ответ"}
-        self.assertNotIn("session_state", self.post("забудь разговор", history=history).json)
+        cleared = self.post("забудь разговор", history=history).json["session_state"]
+        self.assertEqual(cleared, {})
+        with patch("render_app.urllib.request.urlopen", return_value=self.completion("Какой вопрос?")) as api:
+            self.post("А дальше?", history=cleared)
+        self.assertEqual(len(json.loads(api.call_args.args[0].data)["messages"]), 2)
         stopped = self.post("Стоп!", history=history).json
         self.assertTrue(stopped["response"]["end_session"])
         self.assertNotIn("session_state", stopped)
@@ -120,6 +126,39 @@ class RenderWebhookTests(unittest.TestCase):
         self.assertIn("не получил текст", response.json["response"]["text"])
         self.assertIn("without choices", str(logs.output))
         self.assertNotIn("private-body", str(logs.output))
+
+    def test_success_timing_omits_secrets_and_dialogue(self):
+        with patch("render_app.urllib.request.urlopen", return_value=self.completion("private-answer")), \
+                self.assertLogs(render_app.app.logger, level="INFO") as logs:
+            self.assertEqual(self.post("private-question").status_code, 200)
+        output = " ".join(logs.output)
+        self.assertRegex(output, r"OpenRouter success: model=liquid/lfm-3-1.7b:free elapsed_ms=\d+")
+        for secret in ("private-answer", "private-question", "private-test-value", "mock-key"):
+            self.assertNotIn(secret, output)
+
+    def test_deadline_covers_reading_the_response(self):
+        release = threading.Event()
+        reading = threading.Event()
+
+        class SlowResponse(io.BytesIO):
+            def read(self, *args):
+                reading.set()
+                release.wait(timeout=6)
+                return super().read(*args)
+
+        slow = SlowResponse(self.completion("Поздний ответ.").getvalue())
+        try:
+            with patch("render_app.urllib.request.urlopen", return_value=slow):
+                start = time.monotonic()
+                response = self.post("вопрос")
+                elapsed = time.monotonic() - start
+            self.assertTrue(reading.is_set())
+            self.assertGreaterEqual(elapsed, 2.6)
+            self.assertLess(elapsed, 3.5)
+            self.assertIn("не успел", response.json["response"]["text"])
+            self.assertNotIn("session_state", response.json)
+        finally:
+            release.set()
 
     def test_gunicorn_omits_request_target(self):
         config = runpy.run_path("gunicorn.conf.py")

@@ -1,17 +1,24 @@
 import os
 import hmac
 import json
+import logging
 import re
+import threading
 import time
 import urllib.request
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
+app.logger.setLevel(logging.INFO)
 
 OPENROUTER_TIMEOUT_SECONDS = 2.8
+OPENROUTER_WORKERS = 4
+openrouter_slots = threading.BoundedSemaphore(OPENROUTER_WORKERS)
+openrouter_pool = ThreadPoolExecutor(max_workers=OPENROUTER_WORKERS)
 DEFAULT_OPENROUTER_MODEL = "liquid/lfm-3-1.7b:free"
 OPENROUTER_MODEL_ID = re.compile(r"[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*:free")
 SESSION_STATE_LIMIT = 900
@@ -65,6 +72,14 @@ def openrouter_error_reply(error):
         return RATE_LIMIT_REPLIES.get(
             source, "OpenRouter временно ограничил запросы. Давай попробуем позже."
         )
+
+
+def fetch_openrouter(api_request):
+    try:
+        with urllib.request.urlopen(api_request, timeout=OPENROUTER_TIMEOUT_SECONDS) as response:
+            return json.load(response), None
+    except urllib.error.HTTPError as error:
+        return None, openrouter_error_reply(error)
 
 
 def fit_alice_text(text, interrupted=False):
@@ -126,6 +141,7 @@ def health():
 @app.post("/api")
 @app.post("/")
 def webhook():
+    deadline = time.monotonic() + OPENROUTER_TIMEOUT_SECONDS
     expected = os.getenv("ALICE_WEBHOOK_TOKEN", "")
     supplied = request.args.getlist("token")
 
@@ -191,7 +207,9 @@ def webhook():
     if not message:
         return reply("Привет, это Валера. Ну, о чём поговорим?")
     if command == "забудь разговор":
-        return jsonify(alice_response("Давай начнём заново."))
+        result = alice_response("Давай начнём заново.")
+        result["session_state"] = {}
+        return jsonify(result)
 
     if command in STYLE_COMMANDS:
         if not signed_in:
@@ -240,9 +258,21 @@ def webhook():
     )
 
     started = time.monotonic()
+    if not openrouter_slots.acquire(blocking=False):
+        app.logger.warning("OpenRouter busy: model=%s", model)
+        return reply("Валера сейчас занят. Попробуй ещё раз.")
     try:
-        with urllib.request.urlopen(api_request, timeout=OPENROUTER_TIMEOUT_SECONDS) as response:
-            data = json.load(response)
+        try:
+            future = openrouter_pool.submit(fetch_openrouter, api_request)
+        except RuntimeError:
+            openrouter_slots.release()
+            app.logger.warning("OpenRouter worker unavailable: model=%s", model)
+            return reply("Валера временно недоступен. Попробуй ещё раз.")
+        # A timed-out request retains its slot until the network operation ends.
+        future.add_done_callback(lambda _: openrouter_slots.release())
+        data, failure = future.result(timeout=max(0, deadline - time.monotonic()))
+        if failure is not None:
+            return reply(failure)
 
         choices = data.get("choices") if isinstance(data, dict) else None
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
@@ -259,10 +289,9 @@ def webhook():
             app.logger.warning("OpenRouter empty response: model=%s reason=%s elapsed=%.2fs",
                                model, reason, time.monotonic() - started)
             return reply("Валера не получил текст ответа. Попробуй спросить ещё раз.")
+        app.logger.info("OpenRouter success: model=%s elapsed_ms=%d",
+                        model, round((time.monotonic() - started) * 1000))
         return reply(answer, remember=True, interrupted=choice.get("finish_reason") == "length")
-
-    except urllib.error.HTTPError as error:
-        return reply(openrouter_error_reply(error))
     except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
         cause = error.reason if isinstance(error, urllib.error.URLError) else error
         if isinstance(cause, TimeoutError):
