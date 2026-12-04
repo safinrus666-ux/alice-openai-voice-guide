@@ -1,17 +1,28 @@
 import os
 import hmac
 import json
+import logging
 import re
+import threading
 import time
 import urllib.request
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor
 
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
+app.logger.setLevel(logging.INFO)
 
 OPENROUTER_TIMEOUT_SECONDS = 2.8
+OPENROUTER_WORKERS = 4
+openrouter_slots = threading.BoundedSemaphore(OPENROUTER_WORKERS)
+openrouter_pool = ThreadPoolExecutor(max_workers=OPENROUTER_WORKERS)
+DEFAULT_OPENROUTER_MODEL = "liquid/lfm-3-1.7b:free"
+OPENROUTER_MODEL_ID = re.compile(r"[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*:free")
+SESSION_STATE_LIMIT = 900
+SHORT_ANSWER_FALLBACK = "Не получилось дать короткий ответ. Спросите о чём-нибудь более конкретном."
 ALICE_TEXT_LIMIT = 1024
 SENTENCE_END = re.compile(r"""[.!?…]+[»”"')\]]*(?=\s|$)""")
 ABBREVIATION = re.compile(r"(?:^|\s)(?:[А-ЯЁA-Z]|г|ул|рис|стр|тыс|млн|руб|т|д|п|е)\.$")
@@ -63,6 +74,14 @@ def openrouter_error_reply(error):
         )
 
 
+def fetch_openrouter(api_request):
+    try:
+        with urllib.request.urlopen(api_request, timeout=OPENROUTER_TIMEOUT_SECONDS) as response:
+            return json.load(response), None
+    except urllib.error.HTTPError as error:
+        return None, openrouter_error_reply(error)
+
+
 def fit_alice_text(text, interrupted=False):
     text = text.strip()
     if text and not interrupted and len(text) <= ALICE_TEXT_LIMIT:
@@ -84,7 +103,7 @@ def fit_alice_text(text, interrupted=False):
         end = match.end()
     if end:
         return text[:end]
-    return "Не получилось дать короткий ответ. Спросите о чём-нибудь более конкретном."
+    return SHORT_ANSWER_FALLBACK
 
 
 def alice_response(text, end_session=False, *, interrupted=False):
@@ -97,6 +116,23 @@ def alice_response(text, end_session=False, *, interrupted=False):
     }
 
 
+def conversation_pair(question, answer):
+    pair = {"question": question[:300], "answer": answer[:300]}
+    if len(json.dumps(pair, ensure_ascii=True)) > SESSION_STATE_LIMIT:
+        overhead = len(json.dumps({"question": "", "answer": ""}))
+        field_budget = (SESSION_STATE_LIMIT - overhead) // 2
+        for key, value in pair.items():
+            end = 0
+            length = 0
+            for char in value:
+                length += len(json.dumps(char, ensure_ascii=True)) - 2
+                if length > field_budget:
+                    break
+                end += 1
+            pair[key] = value[:end]
+    return pair
+
+
 @app.route("/", methods=["GET"])
 def health():
     return "Alice webhook is running", 200
@@ -105,6 +141,7 @@ def health():
 @app.post("/api")
 @app.post("/")
 def webhook():
+    deadline = time.monotonic() + OPENROUTER_TIMEOUT_SECONDS
     expected = os.getenv("ALICE_WEBHOOK_TOKEN", "")
     supplied = request.args.getlist("token")
 
@@ -140,11 +177,6 @@ def webhook():
         return jsonify({"error": "Invalid request"}), 400
     message = message.strip()
 
-    if not message:
-        return jsonify(alice_response(
-            "Привет, это Валера. Ну, о чём поговорим?"
-        ))
-
     command = message.casefold().strip(" .,!?")
     if command in ("выход", "стоп", "хватит"):
         return jsonify(alice_response("До встречи!", True))
@@ -153,35 +185,65 @@ def webhook():
     signed_in = isinstance(user, dict) and bool(user.get("user_id"))
     state = event.get("state")
     preferences = state.get("user") if signed_in and isinstance(state, dict) else None
+    session_state = state.get("session") if isinstance(state, dict) and not session.get("new") else None
+    history = None
+    if isinstance(session_state, dict):
+        question = session_state.get("question")
+        previous_answer = session_state.get("answer")
+        if isinstance(question, str) and question and isinstance(previous_answer, str) and previous_answer:
+            history = conversation_pair(question, previous_answer)
+
+    def reply(text, *, remember=False, interrupted=False, style_update=None):
+        result = alice_response(text, interrupted=interrupted)
+        spoken = result["response"]["text"]
+        if remember and spoken != SHORT_ANSWER_FALLBACK:
+            result["session_state"] = conversation_pair(message, spoken)
+        elif history:
+            result["session_state"] = history
+        if style_update is not None:
+            result["user_state_update"] = style_update
+        return jsonify(result)
+
+    if not message:
+        return reply("Привет, это Валера. Ну, о чём поговорим?")
+    if command == "забудь разговор":
+        result = alice_response("Давай начнём заново.")
+        result["session_state"] = {}
+        return jsonify(result)
 
     if command in STYLE_COMMANDS:
         if not signed_in:
-            return jsonify(alice_response("Чтобы запомнить стиль, войди в Яндекс на устройстве."))
+            return reply("Чтобы запомнить стиль, войди в Яндекс на устройстве.")
         style = STYLE_COMMANDS[command]
         text = {
             "calm": "Договорились, говорим спокойно.",
             "friendly": "Договорились, говорим по-дружески.",
             None: "Сбрасываю выбранный стиль.",
         }[style]
-        result = alice_response(text)
-        result["user_state_update"] = {"valera_style": style}
-        return jsonify(result)
+        return reply(text, style_update={"valera_style": style})
 
     api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
 
     if not api_key:
-        return jsonify(alice_response(
-            "Ключ OpenRouter пока не настроен."
-        ))
+        return reply("Ключ OpenRouter пока не настроен.")
+
+    model = os.getenv("OPENROUTER_MODEL", "").strip() or DEFAULT_OPENROUTER_MODEL
+    if not OPENROUTER_MODEL_ID.fullmatch(model) and model != "openrouter/free":
+        app.logger.warning("OpenRouter configuration rejected: expected a free model")
+        return reply("Бесплатная модель Валеры пока не настроена.")
 
     style = preferences.get("valera_style") if isinstance(preferences, dict) else None
     style_prompt = STYLE_PROMPTS.get(style, "") if isinstance(style, str) else ""
+    messages = [{"role": "system", "content": (SYSTEM_PROMPT + " " + style_prompt).rstrip()}]
+    if history:
+        messages.extend([
+            {"role": "user", "content": history["question"]},
+            {"role": "assistant", "content": history["answer"]},
+        ])
+    messages.append({"role": "user", "content": message})
     payload = {
-        "model": "liquid/lfm-3-1.7b:free",
-        "messages": [
-            {"role": "system", "content": (SYSTEM_PROMPT + " " + style_prompt).rstrip()},
-            {"role": "user", "content": message}
-        ],
+        "model": model,
+        "messages": messages,
         "max_tokens": 200
     }
 
@@ -196,25 +258,46 @@ def webhook():
     )
 
     started = time.monotonic()
-    interrupted = False
+    if not openrouter_slots.acquire(blocking=False):
+        app.logger.warning("OpenRouter busy: model=%s", model)
+        return reply("Валера сейчас занят. Попробуй ещё раз.")
     try:
-        with urllib.request.urlopen(api_request, timeout=OPENROUTER_TIMEOUT_SECONDS) as response:
-            data = json.load(response)
+        try:
+            future = openrouter_pool.submit(fetch_openrouter, api_request)
+        except RuntimeError:
+            openrouter_slots.release()
+            app.logger.warning("OpenRouter worker unavailable: model=%s", model)
+            return reply("Валера временно недоступен. Попробуй ещё раз.")
+        # A timed-out request retains its slot until the network operation ends.
+        future.add_done_callback(lambda _: openrouter_slots.release())
+        data, failure = future.result(timeout=max(0, deadline - time.monotonic()))
+        if failure is not None:
+            return reply(failure)
 
-        choice = data["choices"][0]
-        answer = choice["message"]["content"]
+        choices = data.get("choices") if isinstance(data, dict) else None
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            app.logger.warning("OpenRouter response without choices: model=%s elapsed=%.2fs",
+                               model, time.monotonic() - started)
+            return reply("Валера не получил текст ответа. Попробуй спросить ещё раз.")
+        choice = choices[0]
+        model_message = choice.get("message")
+        answer = model_message.get("content") if isinstance(model_message, dict) else None
 
         if not isinstance(answer, str) or not answer.strip():
-            answer = "Не удалось получить ответ. Повторите вопрос."
-        else:
-            interrupted = choice.get("finish_reason") == "length"
-            app.logger.info("OpenRouter response received in %.2f s", time.monotonic() - started)
-
-    except urllib.error.HTTPError as error:
-        answer = openrouter_error_reply(error)
-
+            reason = choice.get("finish_reason")
+            reason = reason if reason in ("length", "stop", "content_filter", "error", "tool_calls") else "unknown"
+            app.logger.warning("OpenRouter empty response: model=%s reason=%s elapsed=%.2fs",
+                               model, reason, time.monotonic() - started)
+            return reply("Валера не получил текст ответа. Попробуй спросить ещё раз.")
+        app.logger.info("OpenRouter success: model=%s elapsed_ms=%d",
+                        model, round((time.monotonic() - started) * 1000))
+        return reply(answer, remember=True, interrupted=choice.get("finish_reason") == "length")
     except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
-        app.logger.warning("OpenRouter request failed: %s", type(error).__name__)
-        answer = "Не удалось получить ответ. Попробуйте ещё раз."
-
-    return jsonify(alice_response(answer, interrupted=interrupted))
+        cause = error.reason if isinstance(error, urllib.error.URLError) else error
+        if isinstance(cause, TimeoutError):
+            app.logger.warning("OpenRouter timeout: model=%s elapsed=%.2fs timeout=%.1fs",
+                               model, time.monotonic() - started, OPENROUTER_TIMEOUT_SECONDS)
+            return reply("Валера не успел получить ответ. Попробуй ещё раз.")
+        app.logger.warning("OpenRouter request failed: model=%s type=%s elapsed=%.2fs",
+                           model, type(error).__name__, time.monotonic() - started)
+        return reply("Не удалось получить ответ. Попробуй ещё раз.")
