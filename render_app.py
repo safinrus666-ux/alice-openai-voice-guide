@@ -66,6 +66,12 @@ FACT_QUESTIONS = (
 GROQ_PERMISSION_CODES = {
     "model_permission_blocked_org",
     "model_permission_blocked_project",
+    "unsupported_country_region_territory",
+}
+CLOUDFLARE_DENIAL_CODES = {
+    "1009": "cloudflare_country_block",
+    "1010": "cloudflare_client_signature_block",
+    "1020": "cloudflare_access_rule",
 }
 SHORT_ANSWER_FALLBACK = "Не получилось дать короткий ответ. Спросите о чём-нибудь более конкретном."
 ALICE_TEXT_LIMIT = 1024
@@ -115,6 +121,48 @@ def openrouter_rate_limit(model, metadata, retry_after):
     )
 
 
+def log_groq_access_denial(error):
+    headers = error.headers or {}
+    media_type = headers.get("Content-Type", "").partition(";")[0].strip().lower()
+    media_type = media_type if media_type in ("application/json", "text/html", "text/plain") else "other"
+    cloudflare_headers = bool(headers.get("CF-Ray")) or headers.get("Server", "").lower() == "cloudflare"
+    reason = "unknown"
+    body = b""
+    try:
+        body = error.read(8192)
+    except OSError:
+        body_kind = "unreadable"
+    else:
+        body_kind = "non_json" if body else "empty"
+        try:
+            data = json.loads(body)
+        except ValueError:
+            pass
+        else:
+            body_kind = "json"
+            detail = data.get("error") if isinstance(data, dict) else None
+            if isinstance(detail, dict):
+                code = detail.get("code")
+                if isinstance(code, str) and code in GROQ_PERMISSION_CODES:
+                    reason = code
+                elif detail.get("type") == "permissions_error":
+                    reason = "permissions_error"
+
+    if reason == "unknown":
+        if headers.get("CF-Mitigated", "").lower() == "challenge":
+            reason = "cloudflare_challenge"
+        elif body_kind == "non_json":
+            page = body.decode("utf-8", errors="replace").lower()
+            if cloudflare_headers or "cloudflare" in page:
+                plain_text = re.sub(r"<[^>]*>", " ", page)
+                code = re.search(r"\berror(?:\s+code)?\s*[:#]?\s*(1009|1010|1020)\b", plain_text)
+                if code:
+                    reason = CLOUDFLARE_DENIAL_CODES[code[1]]
+
+    app.logger.warning("Groq access denied: reason=%s body=%s media_type=%s cloudflare_headers=%s",
+                       reason, body_kind, media_type, cloudflare_headers)
+
+
 def fetch_completion(provider, api_key, model, messages, timeout):
     options = (
         {"max_completion_tokens": 200, "reasoning_effort": "none"} if provider == "groq"
@@ -138,15 +186,7 @@ def fetch_completion(provider, api_key, model, messages, timeout):
                 except (OSError, ValueError, KeyError, TypeError):
                     pass
             elif provider == "groq" and error.code == 403:
-                try:
-                    detail = json.loads(error.read(8192))["error"]
-                    code = detail.get("code")
-                    if isinstance(code, str) and code in GROQ_PERMISSION_CODES:
-                        metadata = code
-                    elif detail.get("type") == "permissions_error":
-                        metadata = "permissions_error"
-                except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                    pass
+                log_groq_access_denial(error)
             return None, error.code, metadata, (error.headers or {}).get("Retry-After", "")
     except (ValueError, UnicodeError):
         return None, None, None, ""
@@ -216,10 +256,6 @@ def complete_with_fallback(messages, providers, deadline):
                 reason = f"http_{status}"
                 app.logger.warning("LLM HTTP %d: provider=%s model=%s elapsed_ms=%d", status,
                                    provider, model, round((time.monotonic() - started) * 1000))
-                if provider == "groq" and status == 403:
-                    allowed = (*GROQ_PERMISSION_CODES, "permissions_error")
-                    app.logger.warning("Groq access denied: reason=%s",
-                                       metadata if isinstance(metadata, str) and metadata in allowed else "unknown")
                 failure = "Сервис нейросети временно недоступен."
                 if status == 429:
                     failure = (openrouter_rate_limit(model, metadata, retry_after) if provider == "openrouter"
