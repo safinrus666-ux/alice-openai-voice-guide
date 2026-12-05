@@ -277,6 +277,35 @@ class RenderWebhookTests(unittest.TestCase):
             for secret in ("private-code", "private-body", "private-url", "groq-test-key", "router-test-key"):
                 self.assertNotIn(secret, output)
 
+    def test_groq_403_distinguishes_edge_and_json_without_logging_raw_values(self):
+        cases = (
+            ({"Content-Type": "text/html; charset=utf-8", "CF-Ray": "private-ray"},
+             b"<p>Cloudflare</p><span>Error</span> <b>1010</b> private-body",
+             "cloudflare_client_signature_block", "non_json", "text/html", True),
+            ({"Content-Type": "text/html", "Server": "cloudflare"},
+             b"<b>Error code: 1020</b> private-body",
+             "cloudflare_access_rule", "non_json", "text/html", True),
+            ({"CF-Mitigated": "challenge", "Server": "private-header"},
+             b"", "cloudflare_challenge", "empty", "other", False),
+            ({"Content-Type": "application/json"},
+             b'{"error":{"code":"unsupported_country_region_territory","message":"private-body"}}',
+             "unsupported_country_region_territory", "json", "application/json", False),
+            ({"Content-Type": "private-header", "CF-Ray": "private-ray"},
+             b"private-body", "unknown", "non_json", "other", True),
+            ({"Content-Type": "text/plain"},
+             b"Error 1020 private-body", "unknown", "non_json", "text/plain", False),
+        )
+        for headers, body, reason, kind, media, cloudflare in cases:
+            failure = HTTPError("https://example.test/?token=private-url", 403, "", headers, io.BytesIO(body))
+            with self.subTest(reason=reason, media=media), \
+                    self.assertLogs(render_app.app.logger, level="WARNING") as logs, \
+                    patch("render_app.urllib.request.urlopen", side_effect=[failure, self.completion("Готово.")]):
+                self.assertEqual(self.post("Вопрос").json["response"]["text"], "Готово.")
+            output = "\n".join(logs.output)
+            self.assertIn(f"reason={reason} body={kind} media_type={media} cloudflare_headers={cloudflare}", output)
+            for value in ("private-ray", "private-header", "private-body", "private-url"):
+                self.assertNotIn(value, output)
+
     def test_timeout_and_empty_answer_preserve_history(self):
         history = {"question": "вопрос", "answer": "ответ"}
         for error in (TimeoutError("secret-message"), URLError(TimeoutError("secret-message"))):
