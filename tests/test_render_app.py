@@ -225,6 +225,58 @@ class RenderWebhookTests(unittest.TestCase):
         self.assertEqual(profile["valera_facts"][-1], "😉" * 100)
         self.assertLessEqual(render_app.json_size(profile), 900)
 
+    def test_voice_address_and_memory_variants_never_call_model(self):
+        profile = {"valera_name": "Руслан", "valera_facts": ["я люблю джаз", "я живу в Казани"]}
+        with patch("render_app.urllib.request.urlopen") as api:
+            for command, expected in (
+                ("Валера, ты помнишь, как меня зовут?", "Руслан"),
+                ("Валер — какое у меня имя?", "Руслан"),
+                ("Валера скажи, пожалуйста, моё имя", "Руслан"),
+                ("Валер, как к тебе обращаться?", "Я Валера."),
+                ("Валера, что ты сохранил обо мне?", "джаз"),
+                ("Валер, какие сведения ты обо мне сохранил?", "Руслан"),
+                ("Валера, помнишь, что я люблю?", "джаз"),
+                ("Валер, в каком городе я живу?", "Казани"),
+                ("Валера, где я работаю?", "пока о тебе не знаю"),
+                ("Валер!", "Привет, это Валера"),
+            ):
+                with self.subTest(command=command):
+                    reply = self.post(command, profile=profile).json
+                    self.assertIn(expected, reply["response"]["text"])
+                    self.assertNotIn("user_state_update", reply)
+            self.assertTrue(self.post("Валера, стоп").json["response"]["end_session"])
+            self.assertEqual(self.post("Валер, меня зовут Маша").json["user_state_update"],
+                             {"valera_name": "Маша"})
+        api.assert_not_called()
+
+    def test_voice_address_is_removed_only_at_start_and_at_a_word_boundary(self):
+        with patch("render_app.urllib.request.urlopen", side_effect=[
+            self.completion("Ответ.") for _ in range(3)
+        ]) as api:
+            for command in ("Валера, расскажи про Москву", "Валерий живёт в Москве", "Позови Валеру"):
+                self.post(command)
+        prompts = [json.loads(call.args[0].data)["messages"][-1]["content"] for call in api.call_args_list]
+        self.assertEqual(prompts, ["расскажи про Москву", "Валерий живёт в Москве", "Позови Валеру"])
+
+    def test_groq_403_logs_only_known_categories_and_keeps_nvidia_reserve(self):
+        for error, expected in (
+            ({"code": "model_permission_blocked_org"}, "model_permission_blocked_org"),
+            ({"code": "model_permission_blocked_project"}, "model_permission_blocked_project"),
+            ({"code": "private-code", "type": "permissions_error"}, "permissions_error"),
+            ({"code": "private-code"}, "unknown"),
+        ):
+            error["message"] = "private-body"
+            body = io.BytesIO(json.dumps({"error": error}).encode())
+            failure = HTTPError("https://example.test/?token=private-url", 403, "", {}, body)
+            with self.subTest(expected=expected), self.assertLogs(render_app.app.logger, level="WARNING") as logs, \
+                    patch("render_app.urllib.request.urlopen", side_effect=[failure, self.completion("Готово.")]) as api:
+                self.assertEqual(self.post("Вопрос").json["response"]["text"], "Готово.")
+            self.assertEqual(json.loads(api.call_args.args[0].data)["model"], render_app.OPENROUTER_MODEL)
+            output = "\n".join(logs.output)
+            self.assertIn(f"Groq access denied: reason={expected}", output)
+            for secret in ("private-code", "private-body", "private-url", "groq-test-key", "router-test-key"):
+                self.assertNotIn(secret, output)
+
     def test_timeout_and_empty_answer_preserve_history(self):
         history = {"question": "вопрос", "answer": "ответ"}
         for error in (TimeoutError("secret-message"), URLError(TimeoutError("secret-message"))):
