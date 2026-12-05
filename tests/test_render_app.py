@@ -5,10 +5,40 @@ import runpy
 import threading
 import time
 import unittest
+from contextlib import contextmanager
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
+from urllib.request import Request
+
+import httpx
 
 import render_app
+
+
+@contextmanager
+def mock_model_http(**kwargs):
+    # Reuse the same fixtures for the OpenRouter transport and the official
+    # Groq SDK. Intercept HTTPX only after the SDK builds its real request.
+    with patch("render_app.urllib.request.urlopen", **kwargs) as upstream:
+        def send(_client, request, **_kwargs):
+            comparable = Request(str(request.url), data=request.content,
+                                 headers=dict(request.headers), method=request.method)
+            try:
+                with upstream(comparable, timeout=request.extensions["timeout"]["read"]) as reply:
+                    return httpx.Response(200, content=reply.read(),
+                                          headers={"Content-Type": "application/json"}, request=request)
+            except HTTPError as error:
+                with error:
+                    return httpx.Response(error.code, content=error.read(),
+                                          headers=dict(error.headers or {}), request=request)
+            except (TimeoutError, URLError) as error:
+                cause = error.reason if isinstance(error, URLError) else error
+                if isinstance(cause, TimeoutError):
+                    raise httpx.ReadTimeout("mock timeout", request=request) from error
+                raise httpx.ConnectError("mock connection error", request=request) from error
+
+        with patch.object(httpx.Client, "send", send):
+            yield upstream
 
 
 class RenderWebhookTests(unittest.TestCase):
@@ -90,12 +120,13 @@ class RenderWebhookTests(unittest.TestCase):
     def test_groq_model_override_character_and_default(self):
         for configured in ("", "qwen/custom-model"):
             with self.subTest(model=configured), patch.dict(os.environ, GROQ_MODEL=configured):
-                with patch("render_app.urllib.request.urlopen", return_value=self.completion("Привет!")) as api:
+                with mock_model_http(return_value=self.completion("Привет!")) as api:
                     self.assertEqual(self.post("Привет").json["response"]["text"], "Привет!")
                 request = api.call_args.args[0]
                 payload = json.loads(request.data)
                 self.assertEqual(request.full_url, render_app.MODEL_ENDPOINTS["groq"])
                 self.assertEqual(request.get_header("Authorization"), "Bearer groq-test-key")
+                self.assertTrue(request.get_header("User-agent").startswith("Groq/Python "))
                 self.assertEqual(payload["model"], configured or "qwen/qwen3.8-27b")
                 self.assertEqual(payload["reasoning_effort"], "none")
                 self.assertEqual(payload["max_completion_tokens"], 200)
@@ -105,7 +136,7 @@ class RenderWebhookTests(unittest.TestCase):
 
     def test_missing_groq_key_uses_only_fixed_free_backup(self):
         with patch.dict(os.environ, GROQ_API_KEY="", OPENROUTER_MODEL="openai/gpt-4o"), \
-                patch("render_app.urllib.request.urlopen", return_value=self.completion("Ответ.")) as api:
+                mock_model_http(return_value=self.completion("Ответ.")) as api:
             self.assertEqual(self.post("Привет").json["response"]["text"], "Ответ.")
         api.assert_called_once()
         request = api.call_args.args[0]
@@ -115,14 +146,24 @@ class RenderWebhookTests(unittest.TestCase):
         self.assertEqual(payload["model"], "nvidia/nemotron-3.5-lightning:free")
         self.assertEqual(payload["reasoning"], {"effort": "none"})
 
+    def test_sdk_uses_official_endpoint_and_does_not_retry_groq_429(self):
+        limited = HTTPError("https://example.test", 429, "", {"Retry-After": "30"}, io.BytesIO(b"{}"))
+        with patch.dict(os.environ, GROQ_BASE_URL="https://example.invalid"), \
+                mock_model_http(side_effect=[limited, self.completion("Резерв ответил.")]) as api:
+            data = self.post("Привет").json
+        self.assertEqual(data["response"]["text"], "Резерв ответил.")
+        requests = [call.args[0] for call in api.call_args_list]
+        self.assertEqual([request.full_url for request in requests], list(render_app.MODEL_ENDPOINTS.values()))
+        self.assertTrue(requests[0].get_header("User-agent").startswith("Groq/Python "))
+
     def test_missing_keys_do_not_call_network(self):
         with patch.dict(os.environ, GROQ_API_KEY="", OPENROUTER_API_KEY=""), \
-                patch("render_app.urllib.request.urlopen") as api:
+                mock_model_http() as api:
             self.assertIn("не настроена", self.post("Привет").json["response"]["text"])
         api.assert_not_called()
 
     def test_history_is_limited_to_current_session(self):
-        with patch("render_app.urllib.request.urlopen", side_effect=[
+        with mock_model_http(side_effect=[
             self.completion("Марс — красная планета."), self.completion("У него два спутника."),
             self.completion("Расскажи подробнее."),
         ]) as api:
@@ -141,7 +182,7 @@ class RenderWebhookTests(unittest.TestCase):
         history = {"question": "вопрос", "answer": "ответ"}
         cleared = self.post("забудь разговор", history=history).json["session_state"]
         self.assertEqual(cleared, {})
-        with patch("render_app.urllib.request.urlopen", return_value=self.completion("Какой вопрос?")) as api:
+        with mock_model_http(return_value=self.completion("Какой вопрос?")) as api:
             self.post("А дальше?", history=cleared)
         self.assertEqual(len(json.loads(api.call_args.args[0].data)["messages"]), 2)
         stopped = self.post("Стоп!", history=history).json
@@ -154,12 +195,12 @@ class RenderWebhookTests(unittest.TestCase):
 
     def test_name_survives_topic_change_and_new_session(self):
         profile = {}
-        with patch("render_app.urllib.request.urlopen") as api:
+        with mock_model_http() as api:
             learned = self.post("Меня зовут руслан.", profile=profile, new=True).json
             api.assert_not_called()
         profile.update(learned["user_state_update"])
         self.assertEqual(profile, {"valera_name": "Руслан"})
-        with patch("render_app.urllib.request.urlopen", side_effect=[
+        with mock_model_http(side_effect=[
             self.completion("Марс красный."), self.completion("Сварим борщ."),
         ]) as api:
             first = self.post("Расскажи про Марс.", profile=profile).json["session_state"]
@@ -177,7 +218,7 @@ class RenderWebhookTests(unittest.TestCase):
     def test_profile_commands_and_clear(self):
         history = {"turns": [{"question": "вопрос", "answer": "ответ"}]}
         profile = {"valera_style": "calm", "valera_name": "Саша"}
-        with patch("render_app.urllib.request.urlopen") as api:
+        with mock_model_http() as api:
             stored = self.post("Запомни, что я люблю джаз.", profile=profile).json
             profile.update(stored["user_state_update"])
             shown = self.post("Покажи память", profile=profile).json["response"]["text"]
@@ -199,14 +240,14 @@ class RenderWebhookTests(unittest.TestCase):
         signed_out = self.post("Как меня зовут?", profile=profile, signed_in=False).json
         self.assertIn("не знаю", signed_out["response"]["text"])
         self.assertNotIn("user_state_update", self.post("Меня зовут Маша", signed_in=False).json)
-        with patch("render_app.urllib.request.urlopen", return_value=self.completion("Наверное, ты Саша.")):
+        with mock_model_http(return_value=self.completion("Наверное, ты Саша.")):
             reply = self.post("Угадай моё имя.", profile={}).json
         self.assertNotIn("user_state_update", reply)
         self.assertIn("не знаю", self.post("Как меня зовут?", profile={}).json["response"]["text"])
 
     def test_retains_three_recent_turns_within_utf8_budget(self):
         history = {}
-        with patch("render_app.urllib.request.urlopen", side_effect=[
+        with mock_model_http(side_effect=[
             self.completion("Длинный ответ! " + "🙂" * 300) for _ in range(4)
         ]) as api:
             for index in range(4):
@@ -227,7 +268,7 @@ class RenderWebhookTests(unittest.TestCase):
 
     def test_voice_address_and_memory_variants_never_call_model(self):
         profile = {"valera_name": "Руслан", "valera_facts": ["я люблю джаз", "я живу в Казани"]}
-        with patch("render_app.urllib.request.urlopen") as api:
+        with mock_model_http() as api:
             for command, expected in (
                 ("Валера, ты помнишь, как меня зовут?", "Руслан"),
                 ("Валер — какое у меня имя?", "Руслан"),
@@ -250,7 +291,7 @@ class RenderWebhookTests(unittest.TestCase):
         api.assert_not_called()
 
     def test_voice_address_is_removed_only_at_start_and_at_a_word_boundary(self):
-        with patch("render_app.urllib.request.urlopen", side_effect=[
+        with mock_model_http(side_effect=[
             self.completion("Ответ.") for _ in range(3)
         ]) as api:
             for command in ("Валера, расскажи про Москву", "Валерий живёт в Москве", "Позови Валеру"):
@@ -269,7 +310,7 @@ class RenderWebhookTests(unittest.TestCase):
             body = io.BytesIO(json.dumps({"error": error}).encode())
             failure = HTTPError("https://example.test/?token=private-url", 403, "", {}, body)
             with self.subTest(expected=expected), self.assertLogs(render_app.app.logger, level="WARNING") as logs, \
-                    patch("render_app.urllib.request.urlopen", side_effect=[failure, self.completion("Готово.")]) as api:
+                    mock_model_http(side_effect=[failure, self.completion("Готово.")]) as api:
                 self.assertEqual(self.post("Вопрос").json["response"]["text"], "Готово.")
             self.assertEqual(json.loads(api.call_args.args[0].data)["model"], render_app.OPENROUTER_MODEL)
             output = "\n".join(logs.output)
@@ -299,7 +340,7 @@ class RenderWebhookTests(unittest.TestCase):
             failure = HTTPError("https://example.test/?token=private-url", 403, "", headers, io.BytesIO(body))
             with self.subTest(reason=reason, media=media), \
                     self.assertLogs(render_app.app.logger, level="WARNING") as logs, \
-                    patch("render_app.urllib.request.urlopen", side_effect=[failure, self.completion("Готово.")]):
+                    mock_model_http(side_effect=[failure, self.completion("Готово.")]):
                 self.assertEqual(self.post("Вопрос").json["response"]["text"], "Готово.")
             output = "\n".join(logs.output)
             self.assertIn(f"reason={reason} body={kind} media_type={media} cloudflare_headers={cloudflare}", output)
@@ -309,30 +350,30 @@ class RenderWebhookTests(unittest.TestCase):
     def test_timeout_and_empty_answer_preserve_history(self):
         history = {"question": "вопрос", "answer": "ответ"}
         for error in (TimeoutError("secret-message"), URLError(TimeoutError("secret-message"))):
-            with patch("render_app.urllib.request.urlopen", side_effect=error), \
+            with mock_model_http(side_effect=error), \
                     self.assertLogs(render_app.app.logger, level="WARNING") as logs:
                 data = self.post("дальше", history=history).json
             self.assertIn("не успел", data["response"]["text"])
             self.assertEqual(data["session_state"], {"turns": [history]})
             self.assertIn("timeout", str(logs.output))
             self.assertNotIn("secret-message", str(logs.output))
-        with patch("render_app.urllib.request.urlopen", side_effect=[self.completion(" ", "length") for _ in range(2)]), \
+        with mock_model_http(side_effect=[self.completion(" ", "length") for _ in range(2)]), \
                 self.assertLogs(render_app.app.logger, level="WARNING") as logs:
             self.assertEqual(self.post("дальше", history=history).json["session_state"], {"turns": [history]})
         self.assertIn("empty_or_unusable", str(logs.output))
 
     def test_rate_limit_and_truncated_answer(self):
-        with patch("render_app.urllib.request.urlopen", side_effect=[
+        with mock_model_http(side_effect=[
                 HTTPError("https://example.test", 429, "", {}, io.BytesIO(b"{}")) for _ in range(2)]):
             self.assertIn("ограничил", self.post("вопрос").json["response"]["text"])
-        with patch("render_app.urllib.request.urlopen", return_value=self.completion("Готово. Незаверш", "length")):
+        with mock_model_http(return_value=self.completion("Готово. Незаверш", "length")):
             data = self.post("вопрос").json
         self.assertEqual(data["response"]["text"], "Готово.")
         self.assertEqual(data["session_state"]["turns"][-1]["answer"], "Готово.")
 
     def test_missing_choices_is_logged_without_response_body(self):
         body = io.BytesIO(b'{"choices":[],"extra":"private-body"}')
-        with patch("render_app.urllib.request.urlopen", side_effect=[io.BytesIO(body.getvalue()) for _ in range(2)]), \
+        with mock_model_http(side_effect=[io.BytesIO(body.getvalue()) for _ in range(2)]), \
                 self.assertLogs(render_app.app.logger, level="WARNING") as logs:
             response = self.post("вопрос")
         self.assertIn("не получил текст", response.json["response"]["text"])
@@ -343,7 +384,7 @@ class RenderWebhookTests(unittest.TestCase):
         success = {"choices": [{"message": {"content": "private-answer"}, "finish_reason": "stop"}],
                    "usage": {"prompt_tokens": 15, "completion_tokens": 12,
                              "completion_tokens_details": {"reasoning_tokens": 0}}}
-        with patch("render_app.urllib.request.urlopen", return_value=io.BytesIO(json.dumps(success).encode())), \
+        with mock_model_http(return_value=io.BytesIO(json.dumps(success).encode())), \
                 self.assertLogs(render_app.app.logger, level="INFO") as logs:
             self.assertEqual(self.post("private-question").status_code, 200)
         output = " ".join(logs.output)
@@ -356,7 +397,7 @@ class RenderWebhookTests(unittest.TestCase):
     def test_groq_rate_limit_falls_back_with_same_history(self):
         overloaded = HTTPError("https://example.test/?token=private-url", 429, "", {},
                                io.BytesIO(b'{"error":{"private":"hidden-body"}}'))
-        with patch("render_app.urllib.request.urlopen", side_effect=[
+        with mock_model_http(side_effect=[
             overloaded, self.completion("Вот ответ."),
         ]) as api, self.assertLogs(render_app.app.logger, level="INFO") as logs:
             response = self.post("private-question", history={"question": "Марс", "answer": "Красная планета."})
@@ -380,7 +421,7 @@ class RenderWebhookTests(unittest.TestCase):
                               "finish_reason": "length"}],
                  "usage": {"completion_tokens": 200,
                            "completion_tokens_details": {"reasoning_tokens": 200}}}
-        with patch("render_app.urllib.request.urlopen", side_effect=[
+        with mock_model_http(side_effect=[
             io.BytesIO(json.dumps(empty).encode()), self.completion("Готово."),
         ]) as api, self.assertLogs(render_app.app.logger, level="INFO") as logs:
             self.assertEqual(self.post("вопрос").json["response"]["text"], "Готово.")
@@ -390,7 +431,7 @@ class RenderWebhookTests(unittest.TestCase):
         self.assertNotIn("secret-reasoning", output)
 
     def test_groq_socket_timeout_preserves_budget_for_backup(self):
-        with patch("render_app.urllib.request.urlopen", side_effect=[
+        with mock_model_http(side_effect=[
             URLError(TimeoutError("private-error")), self.completion("Резерв ответил."),
         ]) as api:
             self.assertEqual(self.post("вопрос").json["response"]["text"], "Резерв ответил.")
@@ -399,7 +440,7 @@ class RenderWebhookTests(unittest.TestCase):
     def test_authentication_error_from_openrouter_is_not_retried(self):
         error = HTTPError("https://example.test", 401, "", {}, io.BytesIO(b""))
         with patch.dict(os.environ, GROQ_API_KEY=""), \
-                patch("render_app.urllib.request.urlopen", side_effect=error) as api:
+                mock_model_http(side_effect=error) as api:
             self.assertEqual(self.post("вопрос").status_code, 200)
         api.assert_called_once()
 
@@ -421,7 +462,7 @@ class RenderWebhookTests(unittest.TestCase):
                     raise HTTPError("https://example.test", 503, "", {}, io.BytesIO(b""))
                 return slow
 
-            with patch("render_app.urllib.request.urlopen", side_effect=upstream) as api:
+            with mock_model_http(side_effect=upstream) as api:
                 start = time.monotonic()
                 response = self.post("вопрос")
                 elapsed = time.monotonic() - start

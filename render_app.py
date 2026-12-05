@@ -11,11 +11,14 @@ import urllib.error
 from concurrent.futures import ThreadPoolExecutor
 
 from flask import Flask, request, jsonify
+from groq import APIConnectionError, APIStatusError, APITimeoutError, Groq
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
 app.json.ensure_ascii = False
 app.logger.setLevel(logging.INFO)
+# Keep SDK debug traces out of logs even if GROQ_LOG was set in the environment.
+logging.getLogger("groq").setLevel(logging.WARNING)
 
 RESPONSE_TIMEOUT_SECONDS = 2.8
 GROQ_SOCKET_TIMEOUT_SECONDS = 1.6
@@ -23,10 +26,11 @@ MODEL_WORKERS = 4
 model_slots = threading.BoundedSemaphore(MODEL_WORKERS)
 model_pool = ThreadPoolExecutor(max_workers=MODEL_WORKERS)
 DEFAULT_GROQ_MODEL = "qwen/qwen3.8-27b"
+GROQ_BASE_URL = "https://api.groq.com"
 GROQ_MODEL_ID = re.compile(r"[a-z0-9][a-z0-9._/-]{0,127}")
 OPENROUTER_MODEL = "nvidia/nemotron-3.5-lightning:free"
 MODEL_ENDPOINTS = {
-    "groq": "https://api.groq.com/openai/v1/chat/completions",
+    "groq": f"{GROQ_BASE_URL}/openai/v1/chat/completions",
     "openrouter": "https://openrouter.ai/api/v1/chat/completions",
 }
 FINISH_REASONS = ("stop", "length", "content_filter", "tool_calls", "error")
@@ -121,32 +125,25 @@ def openrouter_rate_limit(model, metadata, retry_after):
     )
 
 
-def log_groq_access_denial(error):
-    headers = error.headers or {}
+def log_groq_access_denial(headers, body):
     media_type = headers.get("Content-Type", "").partition(";")[0].strip().lower()
     media_type = media_type if media_type in ("application/json", "text/html", "text/plain") else "other"
     cloudflare_headers = bool(headers.get("CF-Ray")) or headers.get("Server", "").lower() == "cloudflare"
     reason = "unknown"
-    body = b""
+    body_kind = "non_json" if body else "empty"
     try:
-        body = error.read(8192)
-    except OSError:
-        body_kind = "unreadable"
+        data = json.loads(body)
+    except ValueError:
+        pass
     else:
-        body_kind = "non_json" if body else "empty"
-        try:
-            data = json.loads(body)
-        except ValueError:
-            pass
-        else:
-            body_kind = "json"
-            detail = data.get("error") if isinstance(data, dict) else None
-            if isinstance(detail, dict):
-                code = detail.get("code")
-                if isinstance(code, str) and code in GROQ_PERMISSION_CODES:
-                    reason = code
-                elif detail.get("type") == "permissions_error":
-                    reason = "permissions_error"
+        body_kind = "json"
+        detail = data.get("error") if isinstance(data, dict) else None
+        if isinstance(detail, dict):
+            code = detail.get("code")
+            if isinstance(code, str) and code in GROQ_PERMISSION_CODES:
+                reason = code
+            elif detail.get("type") == "permissions_error":
+                reason = "permissions_error"
 
     if reason == "unknown":
         if headers.get("CF-Mitigated", "").lower() == "challenge":
@@ -163,14 +160,34 @@ def log_groq_access_denial(error):
                        reason, body_kind, media_type, cloudflare_headers)
 
 
+def fetch_groq(api_key, model, messages, timeout):
+    try:
+        with Groq(api_key=api_key, base_url=GROQ_BASE_URL, timeout=timeout, max_retries=0) as client:
+            response = client.chat.completions.with_raw_response.create(
+                model=model, messages=messages, max_completion_tokens=200, reasoning_effort="none",
+            )
+            return response.json(), None, None, ""
+    except APITimeoutError:
+        raise TimeoutError from None
+    except APIConnectionError:
+        raise OSError from None
+    except APIStatusError as error:
+        if error.status_code == 403:
+            log_groq_access_denial(error.response.headers, error.response.content[:8192])
+        return None, error.status_code, None, ""
+    except ValueError:
+        return None, None, None, ""
+
+
 def fetch_completion(provider, api_key, model, messages, timeout):
-    options = (
-        {"max_completion_tokens": 200, "reasoning_effort": "none"} if provider == "groq"
-        else {"max_tokens": 200, "reasoning": {"effort": "none"}}
-    )
+    if provider == "groq":
+        return fetch_groq(api_key, model, messages, timeout)
+
     api_request = urllib.request.Request(
-        MODEL_ENDPOINTS[provider],
-        data=json.dumps({"model": model, "messages": messages, **options}).encode("utf-8"),
+        MODEL_ENDPOINTS["openrouter"],
+        data=json.dumps({
+            "model": model, "messages": messages, "max_tokens": 200, "reasoning": {"effort": "none"},
+        }).encode("utf-8"),
         headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json"},
         method="POST",
     )
@@ -180,13 +197,11 @@ def fetch_completion(provider, api_key, model, messages, timeout):
     except urllib.error.HTTPError as error:
         with error:
             metadata = None
-            if provider == "openrouter" and error.code == 429:
+            if error.code == 429:
                 try:
                     metadata = json.loads(error.read(8192))["error"]["metadata"]
                 except (OSError, ValueError, KeyError, TypeError):
                     pass
-            elif provider == "groq" and error.code == 403:
-                log_groq_access_denial(error)
             return None, error.code, metadata, (error.headers or {}).get("Retry-After", "")
     except (ValueError, UnicodeError):
         return None, None, None, ""
