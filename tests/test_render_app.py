@@ -45,8 +45,8 @@ class RenderWebhookTests(unittest.TestCase):
 
     def test_model_override_character_and_default(self):
         for configured, expected in (
-            ("", "liquid/lfm-3-1.7b:free"),
-            ("google/gemma-4-26b-a4b-it:free", "google/gemma-4-26b-a4b-it:free"),
+            ("", "google/gemma-4-26b-a4b-it:free"),
+            ("liquid/lfm-3-1.7b:free", "liquid/lfm-3-1.7b:free"),
         ):
             with self.subTest(model=expected), patch.dict(os.environ, OPENROUTER_MODEL=configured):
                 with patch("render_app.urllib.request.urlopen", return_value=self.completion("Привет!")) as api:
@@ -55,7 +55,7 @@ class RenderWebhookTests(unittest.TestCase):
                 self.assertEqual(payload["model"], expected)
                 self.assertIn("Валера", payload["messages"][0]["content"])
                 self.assertIn("спокойный стиль", payload["messages"][0]["content"])
-                self.assertEqual(api.call_args.kwargs["timeout"], 2.8)
+                self.assertTrue(0 < api.call_args.kwargs["timeout"] <= 2.8)
 
     def test_paid_model_is_not_called(self):
         with patch.dict(os.environ, OPENROUTER_MODEL="openai/gpt-4o"), \
@@ -104,14 +104,14 @@ class RenderWebhookTests(unittest.TestCase):
             self.assertEqual(data["session_state"], history)
             self.assertIn("timeout", str(logs.output))
             self.assertNotIn("secret-message", str(logs.output))
-        with patch("render_app.urllib.request.urlopen", return_value=self.completion(" ", "length")), \
+        with patch("render_app.urllib.request.urlopen", side_effect=[self.completion(" ", "length") for _ in range(3)]), \
                 self.assertLogs(render_app.app.logger, level="WARNING") as logs:
             self.assertEqual(self.post("дальше", history=history).json["session_state"], history)
         self.assertIn("empty response", str(logs.output))
 
     def test_rate_limit_and_truncated_answer(self):
-        error = HTTPError("https://example.test", 429, "", {}, io.BytesIO(b"{}"))
-        with patch("render_app.urllib.request.urlopen", side_effect=error):
+        with patch("render_app.urllib.request.urlopen", side_effect=[
+                HTTPError("https://example.test", 429, "", {}, io.BytesIO(b"{}")) for _ in range(3)]):
             self.assertIn("ограничил", self.post("вопрос").json["response"]["text"])
         with patch("render_app.urllib.request.urlopen", return_value=self.completion("Готово. Незаверш", "length")):
             data = self.post("вопрос").json
@@ -120,11 +120,11 @@ class RenderWebhookTests(unittest.TestCase):
 
     def test_missing_choices_is_logged_without_response_body(self):
         body = io.BytesIO(b'{"choices":[],"extra":"private-body"}')
-        with patch("render_app.urllib.request.urlopen", return_value=body), \
+        with patch("render_app.urllib.request.urlopen", side_effect=[io.BytesIO(body.getvalue()) for _ in range(3)]), \
                 self.assertLogs(render_app.app.logger, level="WARNING") as logs:
             response = self.post("вопрос")
         self.assertIn("не получил текст", response.json["response"]["text"])
-        self.assertIn("without choices", str(logs.output))
+        self.assertIn("missing choices", str(logs.output))
         self.assertNotIn("private-body", str(logs.output))
 
     def test_success_timing_omits_secrets_and_dialogue(self):
@@ -132,9 +132,48 @@ class RenderWebhookTests(unittest.TestCase):
                 self.assertLogs(render_app.app.logger, level="INFO") as logs:
             self.assertEqual(self.post("private-question").status_code, 200)
         output = " ".join(logs.output)
-        self.assertRegex(output, r"OpenRouter success: model=liquid/lfm-3-1.7b:free elapsed_ms=\d+")
+        self.assertRegex(output, r"OpenRouter success: model=google/gemma-4-26b-a4b-it:free elapsed_ms=\d+")
         for secret in ("private-answer", "private-question", "private-test-value", "mock-key"):
             self.assertNotIn(secret, output)
+
+    def test_fallback_keeps_history_and_only_uses_free_models(self):
+        overloaded = HTTPError("https://example.test/?token=private-url", 429, "", {},
+                               io.BytesIO(b'{"error":{"metadata":{"limit_source":"upstream_provider_shared_pool","private":"hidden-body"}}}'))
+        unavailable = HTTPError("https://example.test", 503, "", {}, io.BytesIO(b""))
+        with patch("render_app.urllib.request.urlopen", side_effect=[
+            overloaded, unavailable, self.completion("Вот ответ."),
+        ]) as api, self.assertLogs(render_app.app.logger, level="INFO") as logs:
+            response = self.post("private-question", history={"question": "Марс", "answer": "Красная планета."})
+        self.assertEqual(response.json["session_state"]["answer"], "Вот ответ.")
+        payloads = [json.loads(call.args[0].data) for call in api.call_args_list]
+        self.assertEqual([payload["model"] for payload in payloads], list(render_app.FREE_MODELS))
+        self.assertTrue(all(payload["model"].endswith(":free") for payload in payloads))
+        self.assertTrue(all(payload["messages"] == payloads[0]["messages"] for payload in payloads))
+        self.assertEqual(payloads[0]["messages"][1]["content"], "Марс")
+        timeouts = [call.kwargs["timeout"] for call in api.call_args_list]
+        self.assertTrue(0 < timeouts[2] < timeouts[1] < timeouts[0] <= 2.8)
+        output = " ".join(logs.output)
+        for expected in ("upstream_provider_shared_pool", "reason=http_429", "reason=http_503"):
+            self.assertIn(expected, output)
+        for secret in ("private-question", "private-url", "hidden-body", "mock-key"):
+            self.assertNotIn(secret, output)
+
+    def test_empty_and_embedded_error_fall_back_without_repeating_primary(self):
+        with patch.dict(os.environ, OPENROUTER_MODEL=render_app.FREE_MODELS[1]), \
+                patch("render_app.urllib.request.urlopen", side_effect=[
+                    io.BytesIO(b""),
+                    io.BytesIO(b'{"error":{"code":429}}'),
+                    self.completion("Готово."),
+                ]) as api:
+            self.assertEqual(self.post("вопрос").json["response"]["text"], "Готово.")
+        self.assertEqual([json.loads(call.args[0].data)["model"] for call in api.call_args_list],
+                         [render_app.FREE_MODELS[i] for i in (1, 0, 2)])
+
+    def test_authentication_error_from_openrouter_is_not_retried(self):
+        error = HTTPError("https://example.test", 401, "", {}, io.BytesIO(b""))
+        with patch("render_app.urllib.request.urlopen", side_effect=error) as api:
+            self.assertEqual(self.post("вопрос").status_code, 200)
+        api.assert_called_once()
 
     def test_deadline_covers_reading_the_response(self):
         release = threading.Event()
@@ -148,11 +187,19 @@ class RenderWebhookTests(unittest.TestCase):
 
         slow = SlowResponse(self.completion("Поздний ответ.").getvalue())
         try:
-            with patch("render_app.urllib.request.urlopen", return_value=slow):
+            def upstream(*args, **kwargs):
+                if not reading.is_set() and json.loads(args[0].data)["model"] == render_app.FREE_MODELS[0]:
+                    time.sleep(0.2)
+                    raise HTTPError("https://example.test", 503, "", {}, io.BytesIO(b""))
+                return slow
+
+            with patch("render_app.urllib.request.urlopen", side_effect=upstream) as api:
                 start = time.monotonic()
                 response = self.post("вопрос")
                 elapsed = time.monotonic() - start
             self.assertTrue(reading.is_set())
+            self.assertEqual(api.call_count, 2)
+            self.assertLess(api.call_args.kwargs["timeout"], 2.65)
             self.assertGreaterEqual(elapsed, 2.6)
             self.assertLess(elapsed, 3.5)
             self.assertIn("не успел", response.json["response"]["text"])
