@@ -16,8 +16,9 @@ class RenderWebhookTests(unittest.TestCase):
         env = patch.dict(os.environ, {
             "ALICE_SKILL_ID": "render-test",
             "ALICE_WEBHOOK_TOKEN": "private-test-value",
-            "OPENROUTER_API_KEY": "mock-key",
-            "OPENROUTER_MODEL": "",
+            "GROQ_API_KEY": "groq-test-key",
+            "GROQ_MODEL": "",
+            "OPENROUTER_API_KEY": "router-test-key",
         })
         env.start()
         self.addCleanup(env.stop)
@@ -43,25 +44,39 @@ class RenderWebhookTests(unittest.TestCase):
         self.assertNotIn("other-secret", str(logs.output))
         self.assertNotIn("private-test-value", str(logs.output))
 
-    def test_model_override_character_and_default(self):
-        for configured, expected in (
-            ("", "google/gemma-4-26b-a4b-it:free"),
-            ("liquid/lfm-3-1.7b:free", "liquid/lfm-3-1.7b:free"),
-        ):
-            with self.subTest(model=expected), patch.dict(os.environ, OPENROUTER_MODEL=configured):
+    def test_groq_model_override_character_and_default(self):
+        for configured in ("", "qwen/custom-model"):
+            with self.subTest(model=configured), patch.dict(os.environ, GROQ_MODEL=configured):
                 with patch("render_app.urllib.request.urlopen", return_value=self.completion("Привет!")) as api:
                     self.assertEqual(self.post("Привет").json["response"]["text"], "Привет!")
-                payload = json.loads(api.call_args.args[0].data)
-                self.assertEqual(payload["model"], expected)
+                request = api.call_args.args[0]
+                payload = json.loads(request.data)
+                self.assertEqual(request.full_url, render_app.MODEL_ENDPOINTS["groq"])
+                self.assertEqual(request.get_header("Authorization"), "Bearer groq-test-key")
+                self.assertEqual(payload["model"], configured or "qwen/qwen3.8-27b")
+                self.assertEqual(payload["reasoning_effort"], "none")
+                self.assertEqual(payload["max_completion_tokens"], 200)
                 self.assertIn("Валера", payload["messages"][0]["content"])
                 self.assertIn("спокойный стиль", payload["messages"][0]["content"])
-                self.assertTrue(0 < api.call_args.kwargs["timeout"] <= 2.8)
+                self.assertLessEqual(api.call_args.kwargs["timeout"], 1.6)
 
-    def test_paid_model_is_not_called(self):
-        with patch.dict(os.environ, OPENROUTER_MODEL="openai/gpt-4o"), \
+    def test_missing_groq_key_uses_only_fixed_free_backup(self):
+        with patch.dict(os.environ, GROQ_API_KEY="", OPENROUTER_MODEL="openai/gpt-4o"), \
+                patch("render_app.urllib.request.urlopen", return_value=self.completion("Ответ.")) as api:
+            self.assertEqual(self.post("Привет").json["response"]["text"], "Ответ.")
+        api.assert_called_once()
+        request = api.call_args.args[0]
+        self.assertEqual(request.full_url, render_app.MODEL_ENDPOINTS["openrouter"])
+        self.assertEqual(request.get_header("Authorization"), "Bearer router-test-key")
+        payload = json.loads(request.data)
+        self.assertEqual(payload["model"], "nvidia/nemotron-3.5-lightning:free")
+        self.assertEqual(payload["reasoning"], {"effort": "none"})
+
+    def test_missing_keys_do_not_call_network(self):
+        with patch.dict(os.environ, GROQ_API_KEY="", OPENROUTER_API_KEY=""), \
                 patch("render_app.urllib.request.urlopen") as api:
             self.assertIn("не настроена", self.post("Привет").json["response"]["text"])
-            api.assert_not_called()
+        api.assert_not_called()
 
     def test_history_is_limited_to_current_session(self):
         with patch("render_app.urllib.request.urlopen", side_effect=[
@@ -104,14 +119,14 @@ class RenderWebhookTests(unittest.TestCase):
             self.assertEqual(data["session_state"], history)
             self.assertIn("timeout", str(logs.output))
             self.assertNotIn("secret-message", str(logs.output))
-        with patch("render_app.urllib.request.urlopen", side_effect=[self.completion(" ", "length") for _ in range(3)]), \
+        with patch("render_app.urllib.request.urlopen", side_effect=[self.completion(" ", "length") for _ in range(2)]), \
                 self.assertLogs(render_app.app.logger, level="WARNING") as logs:
             self.assertEqual(self.post("дальше", history=history).json["session_state"], history)
-        self.assertIn("empty response", str(logs.output))
+        self.assertIn("empty_or_unusable", str(logs.output))
 
     def test_rate_limit_and_truncated_answer(self):
         with patch("render_app.urllib.request.urlopen", side_effect=[
-                HTTPError("https://example.test", 429, "", {}, io.BytesIO(b"{}")) for _ in range(3)]):
+                HTTPError("https://example.test", 429, "", {}, io.BytesIO(b"{}")) for _ in range(2)]):
             self.assertIn("ограничил", self.post("вопрос").json["response"]["text"])
         with patch("render_app.urllib.request.urlopen", return_value=self.completion("Готово. Незаверш", "length")):
             data = self.post("вопрос").json
@@ -120,58 +135,74 @@ class RenderWebhookTests(unittest.TestCase):
 
     def test_missing_choices_is_logged_without_response_body(self):
         body = io.BytesIO(b'{"choices":[],"extra":"private-body"}')
-        with patch("render_app.urllib.request.urlopen", side_effect=[io.BytesIO(body.getvalue()) for _ in range(3)]), \
+        with patch("render_app.urllib.request.urlopen", side_effect=[io.BytesIO(body.getvalue()) for _ in range(2)]), \
                 self.assertLogs(render_app.app.logger, level="WARNING") as logs:
             response = self.post("вопрос")
         self.assertIn("не получил текст", response.json["response"]["text"])
-        self.assertIn("missing choices", str(logs.output))
+        self.assertIn("empty_or_unusable", str(logs.output))
         self.assertNotIn("private-body", str(logs.output))
 
-    def test_success_timing_omits_secrets_and_dialogue(self):
-        with patch("render_app.urllib.request.urlopen", return_value=self.completion("private-answer")), \
+    def test_timing_and_token_diagnostics_omit_secrets_and_dialogue(self):
+        success = {"choices": [{"message": {"content": "private-answer"}, "finish_reason": "stop"}],
+                   "usage": {"prompt_tokens": 15, "completion_tokens": 12,
+                             "completion_tokens_details": {"reasoning_tokens": 0}}}
+        with patch("render_app.urllib.request.urlopen", return_value=io.BytesIO(json.dumps(success).encode())), \
                 self.assertLogs(render_app.app.logger, level="INFO") as logs:
             self.assertEqual(self.post("private-question").status_code, 200)
         output = " ".join(logs.output)
-        self.assertRegex(output, r"OpenRouter success: model=google/gemma-4-26b-a4b-it:free elapsed_ms=\d+")
-        for secret in ("private-answer", "private-question", "private-test-value", "mock-key"):
+        self.assertRegex(output, r"provider=groq model=qwen/qwen3.8-27b elapsed_ms=\d+")
+        self.assertIn("finish_reason=stop prompt_tokens=15 completion_tokens=12 reasoning_tokens=0", output)
+        for secret in ("private-answer", "private-question", "private-test-value",
+                       "groq-test-key", "router-test-key"):
             self.assertNotIn(secret, output)
 
-    def test_fallback_keeps_history_and_only_uses_free_models(self):
+    def test_groq_rate_limit_falls_back_with_same_history(self):
         overloaded = HTTPError("https://example.test/?token=private-url", 429, "", {},
-                               io.BytesIO(b'{"error":{"metadata":{"limit_source":"upstream_provider_shared_pool","private":"hidden-body"}}}'))
-        unavailable = HTTPError("https://example.test", 503, "", {}, io.BytesIO(b""))
+                               io.BytesIO(b'{"error":{"private":"hidden-body"}}'))
         with patch("render_app.urllib.request.urlopen", side_effect=[
-            overloaded, unavailable, self.completion("Вот ответ."),
+            overloaded, self.completion("Вот ответ."),
         ]) as api, self.assertLogs(render_app.app.logger, level="INFO") as logs:
             response = self.post("private-question", history={"question": "Марс", "answer": "Красная планета."})
         self.assertEqual(response.json["session_state"]["answer"], "Вот ответ.")
-        payloads = [json.loads(call.args[0].data) for call in api.call_args_list]
-        self.assertEqual([payload["model"] for payload in payloads], list(render_app.FREE_MODELS))
-        self.assertTrue(all(payload["model"].endswith(":free") for payload in payloads))
-        self.assertTrue(all(payload["messages"] == payloads[0]["messages"] for payload in payloads))
-        self.assertEqual(payloads[0]["messages"][1]["content"], "Марс")
-        timeouts = [call.kwargs["timeout"] for call in api.call_args_list]
-        self.assertTrue(0 < timeouts[2] < timeouts[1] < timeouts[0] <= 2.8)
+        requests = [call.args[0] for call in api.call_args_list]
+        self.assertEqual([request.full_url for request in requests], list(render_app.MODEL_ENDPOINTS.values()))
+        self.assertEqual([request.get_header("Authorization") for request in requests],
+                         ["Bearer groq-test-key", "Bearer router-test-key"])
+        primary, backup = [json.loads(request.data) for request in requests]
+        self.assertEqual(primary["messages"], backup["messages"])
+        self.assertEqual(backup["messages"][1]["content"], "Марс")
+        self.assertEqual(backup["model"], "nvidia/nemotron-3.5-lightning:free")
+        self.assertEqual(backup["reasoning"], {"effort": "none"})
         output = " ".join(logs.output)
-        for expected in ("upstream_provider_shared_pool", "reason=http_429", "reason=http_503"):
-            self.assertIn(expected, output)
-        for secret in ("private-question", "private-url", "hidden-body", "mock-key"):
+        self.assertIn("from=groq to=openrouter reason=http_429", output)
+        for secret in ("private-question", "private-url", "hidden-body", "groq-test-key", "router-test-key"):
             self.assertNotIn(secret, output)
 
-    def test_empty_and_embedded_error_fall_back_without_repeating_primary(self):
-        with patch.dict(os.environ, OPENROUTER_MODEL=render_app.FREE_MODELS[1]), \
-                patch("render_app.urllib.request.urlopen", side_effect=[
-                    io.BytesIO(b""),
-                    io.BytesIO(b'{"error":{"code":429}}'),
-                    self.completion("Готово."),
-                ]) as api:
+    def test_empty_reasoning_only_answer_is_logged_and_falls_back(self):
+        empty = {"choices": [{"message": {"content": "", "reasoning": "secret-reasoning"},
+                              "finish_reason": "length"}],
+                 "usage": {"completion_tokens": 200,
+                           "completion_tokens_details": {"reasoning_tokens": 200}}}
+        with patch("render_app.urllib.request.urlopen", side_effect=[
+            io.BytesIO(json.dumps(empty).encode()), self.completion("Готово."),
+        ]) as api, self.assertLogs(render_app.app.logger, level="INFO") as logs:
             self.assertEqual(self.post("вопрос").json["response"]["text"], "Готово.")
-        self.assertEqual([json.loads(call.args[0].data)["model"] for call in api.call_args_list],
-                         [render_app.FREE_MODELS[i] for i in (1, 0, 2)])
+        self.assertEqual(api.call_count, 2)
+        output = " ".join(logs.output)
+        self.assertIn("finish_reason=length prompt_tokens=- completion_tokens=200 reasoning_tokens=200", output)
+        self.assertNotIn("secret-reasoning", output)
+
+    def test_groq_socket_timeout_preserves_budget_for_backup(self):
+        with patch("render_app.urllib.request.urlopen", side_effect=[
+            URLError(TimeoutError("private-error")), self.completion("Резерв ответил."),
+        ]) as api:
+            self.assertEqual(self.post("вопрос").json["response"]["text"], "Резерв ответил.")
+        self.assertEqual(api.call_count, 2)
 
     def test_authentication_error_from_openrouter_is_not_retried(self):
         error = HTTPError("https://example.test", 401, "", {}, io.BytesIO(b""))
-        with patch("render_app.urllib.request.urlopen", side_effect=error) as api:
+        with patch.dict(os.environ, GROQ_API_KEY=""), \
+                patch("render_app.urllib.request.urlopen", side_effect=error) as api:
             self.assertEqual(self.post("вопрос").status_code, 200)
         api.assert_called_once()
 
@@ -188,7 +219,7 @@ class RenderWebhookTests(unittest.TestCase):
         slow = SlowResponse(self.completion("Поздний ответ.").getvalue())
         try:
             def upstream(*args, **kwargs):
-                if not reading.is_set() and json.loads(args[0].data)["model"] == render_app.FREE_MODELS[0]:
+                if not reading.is_set() and json.loads(args[0].data)["model"] == render_app.DEFAULT_GROQ_MODEL:
                     time.sleep(0.2)
                     raise HTTPError("https://example.test", 503, "", {}, io.BytesIO(b""))
                 return slow
