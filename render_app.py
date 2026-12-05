@@ -15,17 +15,19 @@ app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
 app.logger.setLevel(logging.INFO)
 
-OPENROUTER_TIMEOUT_SECONDS = 2.8
-OPENROUTER_WORKERS = 4
-openrouter_slots = threading.BoundedSemaphore(OPENROUTER_WORKERS)
-openrouter_pool = ThreadPoolExecutor(max_workers=OPENROUTER_WORKERS)
-FREE_MODELS = (
-    "google/gemma-4-26b-a4b-it:free",
-    "liquid/lfm-3-1.7b:free",
-    "nvidia/nemotron-3.5-lightning:free",
-)
-DEFAULT_OPENROUTER_MODEL = FREE_MODELS[0]
-OPENROUTER_MODEL_ID = re.compile(r"[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*:free")
+RESPONSE_TIMEOUT_SECONDS = 2.8
+GROQ_SOCKET_TIMEOUT_SECONDS = 1.6
+MODEL_WORKERS = 4
+model_slots = threading.BoundedSemaphore(MODEL_WORKERS)
+model_pool = ThreadPoolExecutor(max_workers=MODEL_WORKERS)
+DEFAULT_GROQ_MODEL = "qwen/qwen3.8-27b"
+GROQ_MODEL_ID = re.compile(r"[a-z0-9][a-z0-9._/-]{0,127}")
+OPENROUTER_MODEL = "nvidia/nemotron-3.5-lightning:free"
+MODEL_ENDPOINTS = {
+    "groq": "https://api.groq.com/openai/v1/chat/completions",
+    "openrouter": "https://openrouter.ai/api/v1/chat/completions",
+}
+FINISH_REASONS = ("stop", "length", "content_filter", "tool_calls", "error")
 SESSION_STATE_LIMIT = 900
 SHORT_ANSWER_FALLBACK = "Не получилось дать короткий ответ. Спросите о чём-нибудь более конкретном."
 ALICE_TEXT_LIMIT = 1024
@@ -70,29 +72,30 @@ def openrouter_rate_limit(model, metadata, retry_after):
     )
 
 
-def fetch_openrouter(payload, api_key, model, remaining):
+def fetch_completion(provider, api_key, model, messages, timeout):
+    options = (
+        {"max_completion_tokens": 200, "reasoning_effort": "none"} if provider == "groq"
+        else {"max_tokens": 200, "reasoning": {"effort": "none"}}
+    )
     api_request = urllib.request.Request(
-        "https://openrouter.ai/api/v1/chat/completions",
-        data=json.dumps({**payload, "model": model}).encode("utf-8"),
-        headers={
-            "Authorization": "Bearer " + api_key,
-            "Content-Type": "application/json",
-        },
+        MODEL_ENDPOINTS[provider],
+        data=json.dumps({"model": model, "messages": messages, **options}).encode("utf-8"),
+        headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json"},
         method="POST",
     )
     try:
-        with urllib.request.urlopen(api_request, timeout=remaining) as response:
+        with urllib.request.urlopen(api_request, timeout=timeout) as response:
             data = json.load(response)
     except urllib.error.HTTPError as error:
         with error:
             metadata = None
-            if error.code == 429:
+            if provider == "openrouter" and error.code == 429:
                 try:
                     metadata = json.loads(error.read(8192))["error"]["metadata"]
                 except (OSError, ValueError, KeyError, TypeError):
                     pass
             return None, error.code, metadata, (error.headers or {}).get("Retry-After", "")
-    except json.JSONDecodeError:
+    except (ValueError, UnicodeError):
         return None, None, None, ""
 
     embedded = data.get("error") if isinstance(data, dict) else None
@@ -103,42 +106,79 @@ def fetch_openrouter(payload, api_key, model, remaining):
     return data, None, None, ""
 
 
-def complete_with_fallback(payload, api_key, models, deadline):
-    started = time.monotonic()
-    failure = ""
-    for index, model in enumerate(models):
-        remaining = deadline - time.monotonic()
+def log_completion(data, provider, model, started):
+    choices = data.get("choices") if isinstance(data, dict) else None
+    raw_choice = choices[0] if isinstance(choices, list) and choices else None
+    choice = raw_choice if isinstance(raw_choice, dict) else {}
+    message = choice.get("message")
+    answer = message.get("content") if isinstance(message, dict) else None
+    finish = choice.get("finish_reason")
+    finish = finish if finish in FINISH_REASONS else "unknown"
+    usage = data.get("usage") if isinstance(data, dict) else None
+    usage = usage if isinstance(usage, dict) else {}
+    details = usage.get("completion_tokens_details")
+    reasoning_tokens = details.get("reasoning_tokens") if isinstance(details, dict) else None
+    tokens = (usage.get("prompt_tokens"), usage.get("completion_tokens"), reasoning_tokens)
+    prompt, completion, reasoning = (
+        value if type(value) is int and 0 <= value <= 10_000_000 else "-" for value in tokens
+    )
+    usable = isinstance(answer, str) and bool(answer.strip()) and finish not in (
+        "content_filter", "tool_calls", "error"
+    )
+    app.logger.log(
+        logging.INFO if usable else logging.WARNING,
+        "LLM %s: provider=%s model=%s elapsed_ms=%d finish_reason=%s "
+        "prompt_tokens=%s completion_tokens=%s reasoning_tokens=%s",
+        "success" if usable else "empty_or_unusable", provider, model,
+        round((time.monotonic() - started) * 1000), finish, prompt, completion, reasoning,
+    )
+    return (answer, finish == "length") if usable else (None, False)
+
+
+def complete_with_fallback(messages, providers, deadline):
+    failure = "Сервис нейросети временно недоступен."
+    for index, (provider, model, api_key) in enumerate(providers):
+        started = time.monotonic()
+        remaining = deadline - started
         if remaining <= 0:
             raise TimeoutError
-        data, status, metadata, retry_after = fetch_openrouter(payload, api_key, model, remaining)
-        if time.monotonic() >= deadline:
-            raise TimeoutError
-        if status is not None:
-            reason = f"http_{status}"
-            if status == 429:
-                failure = openrouter_rate_limit(model, metadata, retry_after)
-            else:
-                app.logger.warning("OpenRouter status: %d model=%s", status, model)
-                failure = "Сервис нейросети временно недоступен."
-                if not 500 <= status <= 599:
-                    return failure, False, False
+        timeout = remaining
+        if provider == "groq" and index + 1 < len(providers):
+            timeout = min(remaining, GROQ_SOCKET_TIMEOUT_SECONDS)
+        try:
+            data, status, metadata, retry_after = fetch_completion(
+                provider, api_key, model, messages, timeout
+            )
+        except OSError as error:
+            cause = error.reason if isinstance(error, urllib.error.URLError) else error
+            reason = "timeout" if isinstance(cause, TimeoutError) else "network_error"
+            app.logger.warning("LLM %s: provider=%s model=%s elapsed_ms=%d",
+                               reason, provider, model, round((time.monotonic() - started) * 1000))
+            failure = ("Валера не успел получить ответ. Попробуй ещё раз." if reason == "timeout"
+                       else "Сервис нейросети временно недоступен.")
         else:
-            choices = data.get("choices") if isinstance(data, dict) else None
-            choice = choices[0] if isinstance(choices, list) and choices else None
-            message = choice.get("message") if isinstance(choice, dict) else None
-            answer = message.get("content") if isinstance(message, dict) else None
-            if isinstance(answer, str) and answer.strip():
-                app.logger.info("OpenRouter success: model=%s elapsed_ms=%d attempt=%d",
-                                model, round((time.monotonic() - started) * 1000), index + 1)
-                return answer, choice.get("finish_reason") == "length", True
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            if status is not None:
+                reason = f"http_{status}"
+                app.logger.warning("LLM HTTP %d: provider=%s model=%s elapsed_ms=%d", status,
+                                   provider, model, round((time.monotonic() - started) * 1000))
+                failure = "Сервис нейросети временно недоступен."
+                if status == 429:
+                    failure = (openrouter_rate_limit(model, metadata, retry_after) if provider == "openrouter"
+                               else "Сервис временно ограничил запросы. Попробуй позже.")
+                elif status not in (401, 403) and not 500 <= status <= 599:
+                    return failure, False, False
+            else:
+                answer, interrupted = log_completion(data, provider, model, started)
+                if answer is not None:
+                    return answer, interrupted, True
+                reason = "empty_or_unusable"
+                failure = "Валера не получил текст ответа. Попробуй спросить ещё раз."
 
-            reason = "empty_response" if isinstance(choice, dict) else "missing_choices"
-            app.logger.warning("OpenRouter %s: model=%s", reason.replace("_", " "), model)
-            failure = "Валера не получил текст ответа. Попробуй спросить ещё раз."
-
-        if index + 1 < len(models) and time.monotonic() < deadline:
-            app.logger.warning("OpenRouter fallback: from=%s to=%s reason=%s",
-                               model, models[index + 1], reason)
+        if index + 1 < len(providers) and time.monotonic() < deadline:
+            app.logger.warning("LLM fallback: from=%s to=%s reason=%s",
+                               provider, providers[index + 1][0], reason)
 
     return failure, False, False
 
@@ -202,7 +242,7 @@ def health():
 @app.post("/api")
 @app.post("/")
 def webhook():
-    deadline = time.monotonic() + OPENROUTER_TIMEOUT_SECONDS
+    deadline = time.monotonic() + RESPONSE_TIMEOUT_SECONDS
     expected = os.getenv("ALICE_WEBHOOK_TOKEN", "")
     supplied = request.args.getlist("token")
 
@@ -283,15 +323,19 @@ def webhook():
         }[style]
         return reply(text, style_update={"valera_style": style})
 
-    api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
-
-    if not api_key:
-        return reply("Ключ OpenRouter пока не настроен.")
-
-    model = os.getenv("OPENROUTER_MODEL", "").strip() or DEFAULT_OPENROUTER_MODEL
-    if not OPENROUTER_MODEL_ID.fullmatch(model) and model != "openrouter/free":
-        app.logger.warning("OpenRouter configuration rejected: expected a free model")
-        return reply("Бесплатная модель Валеры пока не настроена.")
+    providers = []
+    groq_key = os.getenv("GROQ_API_KEY", "").strip()
+    if groq_key:
+        groq_model = os.getenv("GROQ_MODEL", "").strip() or DEFAULT_GROQ_MODEL
+        if GROQ_MODEL_ID.fullmatch(groq_model):
+            providers.append(("groq", groq_model, groq_key))
+        else:
+            app.logger.warning("Groq configuration rejected: invalid model identifier")
+    openrouter_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+    if openrouter_key:
+        providers.append(("openrouter", OPENROUTER_MODEL, openrouter_key))
+    if not providers:
+        return reply("Модель Валеры пока не настроена.")
 
     style = preferences.get("valera_style") if isinstance(preferences, dict) else None
     style_prompt = STYLE_PROMPTS.get(style, "") if isinstance(style, str) else ""
@@ -302,30 +346,23 @@ def webhook():
             {"role": "assistant", "content": history["answer"]},
         ])
     messages.append({"role": "user", "content": message})
-    payload = {"messages": messages, "max_tokens": 200}
-    models = [model, *(candidate for candidate in FREE_MODELS if candidate != model)][:3]
-
     started = time.monotonic()
-    if not openrouter_slots.acquire(blocking=False):
-        app.logger.warning("OpenRouter busy: model=%s", model)
+    if not model_slots.acquire(blocking=False):
+        app.logger.warning("LLM workers busy")
         return reply("Валера сейчас занят. Попробуй ещё раз.")
     try:
         try:
-            future = openrouter_pool.submit(complete_with_fallback, payload, api_key, models, deadline)
+            future = model_pool.submit(complete_with_fallback, messages, providers, deadline)
         except RuntimeError:
-            openrouter_slots.release()
-            app.logger.warning("OpenRouter worker unavailable: model=%s", model)
+            model_slots.release()
+            app.logger.warning("LLM worker unavailable")
             return reply("Валера временно недоступен. Попробуй ещё раз.")
         # A timed-out request retains its slot until the network operation ends.
-        future.add_done_callback(lambda _: openrouter_slots.release())
+        future.add_done_callback(lambda _: model_slots.release())
         answer, interrupted, remember = future.result(timeout=max(0, deadline - time.monotonic()))
         return reply(answer, remember=remember, interrupted=interrupted)
-    except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
-        cause = error.reason if isinstance(error, urllib.error.URLError) else error
-        if isinstance(cause, TimeoutError):
-            app.logger.warning("OpenRouter timeout: primary_model=%s elapsed=%.2fs timeout=%.1fs",
-                               model, time.monotonic() - started, OPENROUTER_TIMEOUT_SECONDS)
-            return reply("Валера не успел получить ответ. Попробуй ещё раз.")
-        app.logger.warning("OpenRouter request failed: model=%s type=%s elapsed=%.2fs",
-                           model, type(error).__name__, time.monotonic() - started)
-        return reply("Не удалось получить ответ. Попробуй ещё раз.")
+    except TimeoutError:
+        app.logger.warning("LLM deadline exceeded: elapsed_ms=%d budget_ms=%d",
+                           round((time.monotonic() - started) * 1000),
+                           round(RESPONSE_TIMEOUT_SECONDS * 1000))
+        return reply("Валера не успел получить ответ. Попробуй ещё раз.")
