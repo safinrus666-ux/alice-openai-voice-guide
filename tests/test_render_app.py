@@ -16,6 +16,7 @@ class RenderWebhookTests(unittest.TestCase):
         env = patch.dict(os.environ, {
             "ALICE_SKILL_ID": "render-test",
             "ALICE_WEBHOOK_TOKEN": "private-test-value",
+            "ALICE_WEBHOOK_TOKEN_NEXT": "",
             "GROQ_API_KEY": "groq-test-key",
             "GROQ_MODEL": "",
             "OPENROUTER_API_KEY": "router-test-key",
@@ -43,6 +44,48 @@ class RenderWebhookTests(unittest.TestCase):
             self.assertEqual(self.post("Привет", skill="wrong").status_code, 403)
         self.assertNotIn("other-secret", str(logs.output))
         self.assertNotIn("private-test-value", str(logs.output))
+
+    def test_token_rotation_and_retirement(self):
+        current = "private-test-value"
+        next_token = "новый+test/secret="
+        with patch.dict(os.environ, ALICE_WEBHOOK_TOKEN_NEXT=next_token):
+            for path in ("/", "/api"):
+                for token in (current, next_token):
+                    with self.subTest(path=path, token="current" if token == current else "next"):
+                        response = self.client.post(path, query_string={"token": token}, json={
+                            "session": {"skill_id": "render-test"}, "request": {"command": ""},
+                        })
+                        self.assertEqual(response.status_code, 200)
+                        self.assertEqual(response.json["version"], "1.0")
+            self.assertEqual(self.post("", token=next_token, skill="wrong").status_code, 403)
+
+        with patch.dict(os.environ, ALICE_WEBHOOK_TOKEN=next_token, ALICE_WEBHOOK_TOKEN_NEXT=""):
+            self.assertEqual(self.post("", token=next_token).status_code, 200)
+            self.assertEqual(self.post("", token=current).status_code, 403)
+
+    def test_next_token_alone_is_supported_and_unset_tokens_fail_closed(self):
+        with patch.dict(os.environ, ALICE_WEBHOOK_TOKEN="", ALICE_WEBHOOK_TOKEN_NEXT="next-only"):
+            self.assertEqual(self.post("", token="next-only").status_code, 200)
+            self.assertEqual(self.post("", token="").status_code, 403)
+        with patch.dict(os.environ, ALICE_WEBHOOK_TOKEN="", ALICE_WEBHOOK_TOKEN_NEXT=""):
+            self.assertEqual(self.post("", token="next-only").status_code, 403)
+            self.assertEqual(self.post("", token="").status_code, 403)
+
+    def test_invalid_token_parameters_do_not_reach_json_or_expose_secrets(self):
+        current = "private-test-value"
+        next_token = "next-private-test-value"
+        invalid = "invalid-private-test-value"
+        with patch.dict(os.environ, ALICE_WEBHOOK_TOKEN_NEXT=next_token), \
+                self.assertLogs(render_app.app.logger, level="WARNING") as logs:
+            for query in ({}, {"token": ""}, {"token": invalid}, {"token": [current, next_token]},
+                          {"token": [next_token, next_token]}):
+                result = self.client.post("/api", query_string=query, data="{")
+                self.assertEqual(result.status_code, 403)
+                self.assertEqual(result.json, {"error": "Unauthorized"})
+            self.assertEqual(self.client.post("/api", query_string={"token": next_token},
+                                             data="{").status_code, 400)
+        for token in (current, next_token, invalid):
+            self.assertNotIn(token, "\n".join(logs.output))
 
     def test_groq_model_override_character_and_default(self):
         for configured in ("", "qwen/custom-model"):

@@ -1,4 +1,5 @@
 import os
+import hashlib
 import hmac
 import json
 import logging
@@ -239,18 +240,26 @@ def health():
     return "Alice webhook is running", 200
 
 
+def authorized_webhook_token(supplied):
+    if len(supplied) != 1 or not supplied[0]:
+        return False
+
+    presented = hashlib.sha256(supplied[0].encode("utf-8")).digest()
+    current = os.getenv("ALICE_WEBHOOK_TOKEN", "")
+    next_token = os.getenv("ALICE_WEBHOOK_TOKEN_NEXT", "")
+    # Compare both fixed-length digests before deciding which token matched.
+    current_matches = hmac.compare_digest(presented, hashlib.sha256(current.encode("utf-8")).digest())
+    next_matches = hmac.compare_digest(presented, hashlib.sha256(next_token.encode("utf-8")).digest())
+    return (bool(current) and current_matches) or (bool(next_token) and next_matches)
+
+
 @app.post("/api")
 @app.post("/")
 def webhook():
     deadline = time.monotonic() + RESPONSE_TIMEOUT_SECONDS
-    expected = os.getenv("ALICE_WEBHOOK_TOKEN", "")
     supplied = request.args.getlist("token")
-
-    if not expected or len(supplied) != 1 or not hmac.compare_digest(
-        expected.encode("utf-8"), supplied[0].encode("utf-8")
-    ):
-        reason = "not_configured" if not expected else "missing_or_invalid"
-        app.logger.warning("Alice webhook rejected: token_%s", reason)
+    if not authorized_webhook_token(supplied):
+        app.logger.warning("Alice webhook rejected: unauthorized")
         return jsonify({"error": "Unauthorized"}), 403
 
     # The secret has been verified. Accept JSON even if a proxy omitted
