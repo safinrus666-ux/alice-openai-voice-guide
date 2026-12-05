@@ -26,11 +26,11 @@ class RenderWebhookTests(unittest.TestCase):
         self.client = render_app.app.test_client()
 
     def post(self, command, *, history=None, new=False, skill="render-test",
-             token="private-test-value"):
+             token="private-test-value", profile=None, signed_in=True):
         return self.client.post("/api", query_string={"token": token}, json={
-            "session": {"skill_id": skill, "new": new, "user": {"user_id": "test-user"}},
+            "session": {"skill_id": skill, "new": new, "user": {"user_id": "test-user"} if signed_in else {}},
             "request": {"command": command},
-            "state": {"session": history, "user": {"valera_style": "calm"}},
+            "state": {"session": history, "user": {"valera_style": "calm"} if profile is None else profile},
         })
 
     @staticmethod
@@ -128,7 +128,7 @@ class RenderWebhookTests(unittest.TestCase):
         ]) as api:
             first = self.post("Расскажи про Марс.", new=True).json["session_state"]
             answer = self.post("А спутники?", history=first).json
-            self.assertEqual(answer["session_state"]["answer"], "У него два спутника.")
+            self.assertEqual(answer["session_state"]["turns"][-1]["answer"], "У него два спутника.")
             messages = json.loads(api.call_args.args[0].data)["messages"]
             self.assertEqual(messages[1:3], [
                 {"role": "user", "content": "Расскажи про Марс."},
@@ -148,9 +148,82 @@ class RenderWebhookTests(unittest.TestCase):
         self.assertTrue(stopped["response"]["end_session"])
         self.assertNotIn("session_state", stopped)
         style = self.post("запомни спокойный стиль", history=history).json
-        self.assertEqual(style["session_state"], history)
+        self.assertEqual(style["session_state"], {"turns": [history]})
         self.assertEqual(style["user_state_update"], {"valera_style": "calm"})
-        self.assertLessEqual(len(json.dumps(render_app.conversation_pair("🙂" * 300, "я" * 300))), 1024)
+        self.assertLessEqual(render_app.json_size(render_app.conversation_pair("🙂" * 300, "я" * 300)), 1024)
+
+    def test_name_survives_topic_change_and_new_session(self):
+        profile = {}
+        with patch("render_app.urllib.request.urlopen") as api:
+            learned = self.post("Меня зовут руслан.", profile=profile, new=True).json
+            api.assert_not_called()
+        profile.update(learned["user_state_update"])
+        self.assertEqual(profile, {"valera_name": "Руслан"})
+        with patch("render_app.urllib.request.urlopen", side_effect=[
+            self.completion("Марс красный."), self.completion("Сварим борщ."),
+        ]) as api:
+            first = self.post("Расскажи про Марс.", profile=profile).json["session_state"]
+            second = self.post("Как сварить борщ?", history=first, profile=profile).json
+            prompt = json.loads(api.call_args.args[0].data)["messages"]
+        self.assertIn("Твоё имя всегда Валера", prompt[0]["content"])
+        self.assertNotIn("Руслан", prompt[0]["content"])
+        self.assertIn('"имя пользователя": "Руслан"', prompt[-1]["content"])
+        self.assertNotIn("user_state_update", second)
+        self.assertEqual(self.post("Как меня зовут?", profile=profile, new=True).json["response"]["text"],
+                         "Тебя зовут Руслан.")
+        self.assertEqual(self.post("Как тебя зовут?", profile=profile).json["response"]["text"],
+                         "Я Валера.")
+
+    def test_profile_commands_and_clear(self):
+        history = {"turns": [{"question": "вопрос", "answer": "ответ"}]}
+        profile = {"valera_style": "calm", "valera_name": "Саша"}
+        with patch("render_app.urllib.request.urlopen") as api:
+            stored = self.post("Запомни, что я люблю джаз.", profile=profile).json
+            profile.update(stored["user_state_update"])
+            shown = self.post("Покажи память", profile=profile).json["response"]["text"]
+            self.assertIn("Саша", shown)
+            self.assertIn("я люблю джаз", shown)
+            self.assertNotIn("user_state_update", self.post("забудь разговор", profile=profile).json)
+            cleared = self.post("очисти память", profile=profile, history=history).json
+            self.assertEqual(cleared["session_state"], {})
+            self.assertEqual(cleared["user_state_update"],
+                             {"valera_name": None, "valera_facts": None, "valera_style": None})
+            for key, value in cleared["user_state_update"].items():
+                if value is None:
+                    profile.pop(key, None)  # Dialogs deletes a key when the update contains null.
+            self.assertIn("не знаю", self.post("Как меня зовут?", profile=profile, new=True).json["response"]["text"])
+            api.assert_not_called()
+
+    def test_no_inferred_facts_or_signed_out_profile(self):
+        profile = {"valera_name": "Чужое имя"}
+        signed_out = self.post("Как меня зовут?", profile=profile, signed_in=False).json
+        self.assertIn("не знаю", signed_out["response"]["text"])
+        self.assertNotIn("user_state_update", self.post("Меня зовут Маша", signed_in=False).json)
+        with patch("render_app.urllib.request.urlopen", return_value=self.completion("Наверное, ты Саша.")):
+            reply = self.post("Угадай моё имя.", profile={}).json
+        self.assertNotIn("user_state_update", reply)
+        self.assertIn("не знаю", self.post("Как меня зовут?", profile={}).json["response"]["text"])
+
+    def test_retains_three_recent_turns_within_utf8_budget(self):
+        history = {}
+        with patch("render_app.urllib.request.urlopen", side_effect=[
+            self.completion("Длинный ответ! " + "🙂" * 300) for _ in range(4)
+        ]) as api:
+            for index in range(4):
+                result = self.post(f"Тема {index}. " + "я" * 300, history=history).json
+                history = result["session_state"]
+        self.assertEqual(len(history["turns"]), 3)
+        self.assertTrue(history["turns"][0]["question"].startswith("Тема 1."))
+        self.assertLessEqual(render_app.json_size(history), 900)
+        self.assertEqual(len(json.loads(api.call_args.args[0].data)["messages"]), 8)
+
+    def test_profile_size_with_multibyte_facts(self):
+        profile = {"valera_name": "Саша", "valera_style": "calm"}
+        for emoji in ("😀", "🙂", "😉"):
+            result = self.post("запомни " + emoji * 100, profile=profile).json
+            profile.update(result["user_state_update"])
+        self.assertEqual(profile["valera_facts"][-1], "😉" * 100)
+        self.assertLessEqual(render_app.json_size(profile), 900)
 
     def test_timeout_and_empty_answer_preserve_history(self):
         history = {"question": "вопрос", "answer": "ответ"}
@@ -159,12 +232,12 @@ class RenderWebhookTests(unittest.TestCase):
                     self.assertLogs(render_app.app.logger, level="WARNING") as logs:
                 data = self.post("дальше", history=history).json
             self.assertIn("не успел", data["response"]["text"])
-            self.assertEqual(data["session_state"], history)
+            self.assertEqual(data["session_state"], {"turns": [history]})
             self.assertIn("timeout", str(logs.output))
             self.assertNotIn("secret-message", str(logs.output))
         with patch("render_app.urllib.request.urlopen", side_effect=[self.completion(" ", "length") for _ in range(2)]), \
                 self.assertLogs(render_app.app.logger, level="WARNING") as logs:
-            self.assertEqual(self.post("дальше", history=history).json["session_state"], history)
+            self.assertEqual(self.post("дальше", history=history).json["session_state"], {"turns": [history]})
         self.assertIn("empty_or_unusable", str(logs.output))
 
     def test_rate_limit_and_truncated_answer(self):
@@ -174,7 +247,7 @@ class RenderWebhookTests(unittest.TestCase):
         with patch("render_app.urllib.request.urlopen", return_value=self.completion("Готово. Незаверш", "length")):
             data = self.post("вопрос").json
         self.assertEqual(data["response"]["text"], "Готово.")
-        self.assertEqual(data["session_state"]["answer"], "Готово.")
+        self.assertEqual(data["session_state"]["turns"][-1]["answer"], "Готово.")
 
     def test_missing_choices_is_logged_without_response_body(self):
         body = io.BytesIO(b'{"choices":[],"extra":"private-body"}')
@@ -206,7 +279,7 @@ class RenderWebhookTests(unittest.TestCase):
             overloaded, self.completion("Вот ответ."),
         ]) as api, self.assertLogs(render_app.app.logger, level="INFO") as logs:
             response = self.post("private-question", history={"question": "Марс", "answer": "Красная планета."})
-        self.assertEqual(response.json["session_state"]["answer"], "Вот ответ.")
+        self.assertEqual(response.json["session_state"]["turns"][-1]["answer"], "Вот ответ.")
         requests = [call.args[0] for call in api.call_args_list]
         self.assertEqual([request.full_url for request in requests], list(render_app.MODEL_ENDPOINTS.values()))
         self.assertEqual([request.get_header("Authorization") for request in requests],
