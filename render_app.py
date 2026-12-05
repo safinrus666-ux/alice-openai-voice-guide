@@ -19,7 +19,12 @@ OPENROUTER_TIMEOUT_SECONDS = 2.8
 OPENROUTER_WORKERS = 4
 openrouter_slots = threading.BoundedSemaphore(OPENROUTER_WORKERS)
 openrouter_pool = ThreadPoolExecutor(max_workers=OPENROUTER_WORKERS)
-DEFAULT_OPENROUTER_MODEL = "liquid/lfm-3-1.7b:free"
+FREE_MODELS = (
+    "google/gemma-4-26b-a4b-it:free",
+    "liquid/lfm-3-1.7b:free",
+    "nvidia/nemotron-3.5-lightning:free",
+)
+DEFAULT_OPENROUTER_MODEL = FREE_MODELS[0]
 OPENROUTER_MODEL_ID = re.compile(r"[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*:free")
 SESSION_STATE_LIMIT = 900
 SHORT_ANSWER_FALLBACK = "Не получилось дать короткий ответ. Спросите о чём-нибудь более конкретном."
@@ -53,33 +58,89 @@ RATE_LIMIT_REPLIES = {
 }
 
 
-def openrouter_error_reply(error):
-    with error:
-        if error.code != 429:
-            app.logger.warning("OpenRouter status: %s", error.code)
-            return "Сервис нейросети временно недоступен."
-
-        source = None
-        try:
-            source = json.loads(error.read(8192))["error"]["metadata"]["limit_source"]
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
-        if not isinstance(source, str) or source not in RATE_LIMIT_REPLIES:
-            source = "unknown"
-        retry = (error.headers or {}).get("Retry-After", "")
-        retry = retry if re.fullmatch(r"[0-9]{1,8}", retry) else "-"
-        app.logger.warning("OpenRouter status: 429 source=%s retry_after_seconds=%s", source, retry)
-        return RATE_LIMIT_REPLIES.get(
-            source, "OpenRouter временно ограничил запросы. Давай попробуем позже."
-        )
+def openrouter_rate_limit(model, metadata, retry_after):
+    source = metadata.get("limit_source") if isinstance(metadata, dict) else None
+    if not isinstance(source, str) or source not in RATE_LIMIT_REPLIES:
+        source = "unknown"
+    retry = retry_after if re.fullmatch(r"[0-9]{1,8}", retry_after) else "-"
+    app.logger.warning("OpenRouter status: 429 model=%s source=%s retry_after_seconds=%s",
+                       model, source, retry)
+    return RATE_LIMIT_REPLIES.get(
+        source, "OpenRouter временно ограничил запросы. Давай попробуем позже."
+    )
 
 
-def fetch_openrouter(api_request):
+def fetch_openrouter(payload, api_key, model, remaining):
+    api_request = urllib.request.Request(
+        "https://openrouter.ai/api/v1/chat/completions",
+        data=json.dumps({**payload, "model": model}).encode("utf-8"),
+        headers={
+            "Authorization": "Bearer " + api_key,
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
     try:
-        with urllib.request.urlopen(api_request, timeout=OPENROUTER_TIMEOUT_SECONDS) as response:
-            return json.load(response), None
+        with urllib.request.urlopen(api_request, timeout=remaining) as response:
+            data = json.load(response)
     except urllib.error.HTTPError as error:
-        return None, openrouter_error_reply(error)
+        with error:
+            metadata = None
+            if error.code == 429:
+                try:
+                    metadata = json.loads(error.read(8192))["error"]["metadata"]
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
+            return None, error.code, metadata, (error.headers or {}).get("Retry-After", "")
+    except json.JSONDecodeError:
+        return None, None, None, ""
+
+    embedded = data.get("error") if isinstance(data, dict) else None
+    if isinstance(embedded, dict):
+        code = embedded.get("code")
+        if type(code) is int and 400 <= code <= 599:
+            return None, code, embedded.get("metadata"), ""
+    return data, None, None, ""
+
+
+def complete_with_fallback(payload, api_key, models, deadline):
+    started = time.monotonic()
+    failure = ""
+    for index, model in enumerate(models):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        data, status, metadata, retry_after = fetch_openrouter(payload, api_key, model, remaining)
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        if status is not None:
+            reason = f"http_{status}"
+            if status == 429:
+                failure = openrouter_rate_limit(model, metadata, retry_after)
+            else:
+                app.logger.warning("OpenRouter status: %d model=%s", status, model)
+                failure = "Сервис нейросети временно недоступен."
+                if not 500 <= status <= 599:
+                    return failure, False, False
+        else:
+            choices = data.get("choices") if isinstance(data, dict) else None
+            choice = choices[0] if isinstance(choices, list) and choices else None
+            message = choice.get("message") if isinstance(choice, dict) else None
+            answer = message.get("content") if isinstance(message, dict) else None
+            if isinstance(answer, str) and answer.strip():
+                app.logger.info("OpenRouter success: model=%s elapsed_ms=%d attempt=%d",
+                                model, round((time.monotonic() - started) * 1000), index + 1)
+                return answer, choice.get("finish_reason") == "length", True
+
+            reason = "empty_response" if isinstance(choice, dict) else "missing_choices"
+            app.logger.warning("OpenRouter %s: model=%s", reason.replace("_", " "), model)
+            failure = "Валера не получил текст ответа. Попробуй спросить ещё раз."
+
+        if index + 1 < len(models) and time.monotonic() < deadline:
+            app.logger.warning("OpenRouter fallback: from=%s to=%s reason=%s",
+                               model, models[index + 1], reason)
+
+    return failure, False, False
 
 
 def fit_alice_text(text, interrupted=False):
@@ -241,21 +302,8 @@ def webhook():
             {"role": "assistant", "content": history["answer"]},
         ])
     messages.append({"role": "user", "content": message})
-    payload = {
-        "model": model,
-        "messages": messages,
-        "max_tokens": 200
-    }
-
-    api_request = urllib.request.Request(
-        "https://openrouter.ai/api/v1/chat/completions",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": "Bearer " + api_key,
-            "Content-Type": "application/json"
-        },
-        method="POST"
-    )
+    payload = {"messages": messages, "max_tokens": 200}
+    models = [model, *(candidate for candidate in FREE_MODELS if candidate != model)][:3]
 
     started = time.monotonic()
     if not openrouter_slots.acquire(blocking=False):
@@ -263,39 +311,19 @@ def webhook():
         return reply("Валера сейчас занят. Попробуй ещё раз.")
     try:
         try:
-            future = openrouter_pool.submit(fetch_openrouter, api_request)
+            future = openrouter_pool.submit(complete_with_fallback, payload, api_key, models, deadline)
         except RuntimeError:
             openrouter_slots.release()
             app.logger.warning("OpenRouter worker unavailable: model=%s", model)
             return reply("Валера временно недоступен. Попробуй ещё раз.")
         # A timed-out request retains its slot until the network operation ends.
         future.add_done_callback(lambda _: openrouter_slots.release())
-        data, failure = future.result(timeout=max(0, deadline - time.monotonic()))
-        if failure is not None:
-            return reply(failure)
-
-        choices = data.get("choices") if isinstance(data, dict) else None
-        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-            app.logger.warning("OpenRouter response without choices: model=%s elapsed=%.2fs",
-                               model, time.monotonic() - started)
-            return reply("Валера не получил текст ответа. Попробуй спросить ещё раз.")
-        choice = choices[0]
-        model_message = choice.get("message")
-        answer = model_message.get("content") if isinstance(model_message, dict) else None
-
-        if not isinstance(answer, str) or not answer.strip():
-            reason = choice.get("finish_reason")
-            reason = reason if reason in ("length", "stop", "content_filter", "error", "tool_calls") else "unknown"
-            app.logger.warning("OpenRouter empty response: model=%s reason=%s elapsed=%.2fs",
-                               model, reason, time.monotonic() - started)
-            return reply("Валера не получил текст ответа. Попробуй спросить ещё раз.")
-        app.logger.info("OpenRouter success: model=%s elapsed_ms=%d",
-                        model, round((time.monotonic() - started) * 1000))
-        return reply(answer, remember=True, interrupted=choice.get("finish_reason") == "length")
+        answer, interrupted, remember = future.result(timeout=max(0, deadline - time.monotonic()))
+        return reply(answer, remember=remember, interrupted=interrupted)
     except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
         cause = error.reason if isinstance(error, urllib.error.URLError) else error
         if isinstance(cause, TimeoutError):
-            app.logger.warning("OpenRouter timeout: model=%s elapsed=%.2fs timeout=%.1fs",
+            app.logger.warning("OpenRouter timeout: primary_model=%s elapsed=%.2fs timeout=%.1fs",
                                model, time.monotonic() - started, OPENROUTER_TIMEOUT_SECONDS)
             return reply("Валера не успел получить ответ. Попробуй ещё раз.")
         app.logger.warning("OpenRouter request failed: model=%s type=%s elapsed=%.2fs",
